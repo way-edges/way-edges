@@ -118,6 +118,9 @@ impl<'a, 'b> BoxTemporaryCtx<'a, 'b> {
     fn new_animation(&mut self, time_cost: u64, curve: Curve) -> ToggleAnimationRc {
         self.animation_list.new_transition(time_cost, curve)
     }
+    fn animation_list(&self) -> AnimationList {
+        self.animation_list.clone()
+    }
     fn redraw_essential(&self) -> impl Fn() + 'static {
         let has_update = Rc::downgrade(&self.has_update);
         move || {

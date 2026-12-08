@@ -12,7 +12,6 @@ use std::{
 use backend::tray::{init_tray_client, register_tray, TrayBackendHandle, TrayMsg};
 use config::def::widgets::wrapbox::tray::TrayConfig;
 use module::{new_tray_module, TrayModule};
-use util::Or;
 
 use crate::{
     mouse_state::MouseEvent,
@@ -31,28 +30,7 @@ impl TrayCtx {
     }
 
     fn on_mouse_event(&mut self, e: MouseEvent) -> bool {
-        let mut redraw = Or(false);
-
-        match e {
-            MouseEvent::Release(pos, key) => {
-                if let Some((dest, tray, pos)) = self.module.match_tray_id_from_pos(pos) {
-                    redraw.or(tray.on_mouse_event(MouseEvent::Release(pos, key)));
-                    redraw.or(self.module.replace_current_tray(dest));
-                }
-            }
-            MouseEvent::Enter(pos) | MouseEvent::Motion(pos) => {
-                if let Some((dest, tray, pos)) = self.module.match_tray_id_from_pos(pos) {
-                    redraw.or(tray.on_mouse_event(MouseEvent::Motion(pos)));
-                    redraw.or(self.module.replace_current_tray(dest));
-                }
-            }
-            MouseEvent::Leave => {
-                redraw.or(self.module.leave_last_tray());
-            }
-            _ => {}
-        }
-
-        redraw.res()
+        self.module.on_mouse_event(e)
     }
 }
 
@@ -74,7 +52,7 @@ pub fn init_widget(box_temp_ctx: &mut BoxTemporaryCtx, config: TrayConfig) -> Tr
     let rc = Rc::new_cyclic(|weak: &Weak<RefCell<TrayCtx>>| {
         let weak = weak.clone();
 
-        let mut module = new_tray_module(config);
+        let mut module = new_tray_module(config, box_temp_ctx.animation_list());
 
         let s = box_temp_ctx.make_redraw_channel(move |_, dest: TrayMsg| {
             let Some(module) = weak.upgrade() else {
@@ -88,7 +66,7 @@ pub fn init_widget(box_temp_ctx: &mut BoxTemporaryCtx, config: TrayConfig) -> Tr
                 Add(dest, tray) => {
                     let tray_map = m.backend_handle.get_tray_map_mut();
                     tray_map.add_tray(dest.clone(), tray.clone());
-                    m.module.add_tray(dest, tray.lock().unwrap().deref());
+                    m.module.add_tray(dest, tray.lock().unwrap().deref(), true);
                 }
                 Rm(dest) => {
                     let tray_map = m.backend_handle.get_tray_map_mut();
@@ -96,8 +74,9 @@ pub fn init_widget(box_temp_ctx: &mut BoxTemporaryCtx, config: TrayConfig) -> Tr
                     m.module.remove_tray(&dest);
                 }
                 Update(dest) => {
-                    let tray = m.backend_handle.get_tray_map().get(&dest).unwrap().clone();
-                    m.module.update_tray(&dest, tray.lock().unwrap().deref());
+                    if let Some(tray) = m.backend_handle.get_tray_map().get(&dest).cloned() {
+                        m.module.update_tray(&dest, tray.lock().unwrap().deref());
+                    }
                 }
             };
         });
@@ -105,7 +84,7 @@ pub fn init_widget(box_temp_ctx: &mut BoxTemporaryCtx, config: TrayConfig) -> Tr
 
         let map_ptr = backend_handle.get_tray_map();
         map_ptr.iter().for_each(|(k, v)| {
-            module.add_tray(k.clone(), v.lock().unwrap().deref());
+            module.add_tray(k.clone(), v.lock().unwrap().deref(), false);
         });
 
         RefCell::new(TrayCtx {

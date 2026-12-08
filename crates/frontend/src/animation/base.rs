@@ -70,17 +70,35 @@ impl Animation {
             (self.get_y)(x)
         };
     }
+    pub(super) fn finish(&mut self) {
+        self.start_time = Instant::now()
+            .checked_sub(self.animation_costs)
+            .unwrap_or_else(Instant::now);
+        self.cache_y = 1.0;
+    }
+    pub(super) fn is_in_progress(&self) -> bool {
+        !self.animation_costs.is_zero() && self.cache_y < 1.0
+    }
     pub(super) fn flip(&mut self) {
-        let passed = self.start_time.elapsed();
-        if passed < self.animation_costs {
-            self.start_time = Instant::now()
-                .checked_sub(
-                    self.animation_costs
-                        .mul_f64((self.get_x)(1.0 - self.progress())),
-                )
-                .unwrap();
-        } else {
+        if self.animation_costs.is_zero() {
             self.start_time = Instant::now();
+            self.cache_y = 1.0;
+            return;
+        }
+        if self.cache_y >= 1.0 {
+            self.start_time = Instant::now();
+        } else {
+            let passed = self.start_time.elapsed();
+            if passed < self.animation_costs {
+                self.refresh();
+                let target_y = (1.0 - self.progress()).clamp(0.0, 1.0);
+                let x = (self.get_x)(target_y).clamp(0.0, 1.0);
+                self.start_time = Instant::now()
+                    .checked_sub(self.animation_costs.mul_f64(x))
+                    .unwrap_or_else(Instant::now);
+            } else {
+                self.start_time = Instant::now();
+            }
         }
         self.refresh();
     }

@@ -7,7 +7,8 @@ use util::color::{parse_color, COLOR_WHITE};
 use crate::def::{
     shared::{
         color_translate, deserialize_family_owned, dt_family_owned, option_color_translate,
-        parse_family_owned, schema_color, schema_family_owned, schema_optional_color, NumMargins,
+        parse_family_owned, schema_color, schema_family_owned, schema_optional_color, Curve,
+        NumMargins,
     },
     util::parse_optional_color,
 };
@@ -171,6 +172,19 @@ pub struct TrayConfig {
     #[serde(default)]
     pub header_menu_align: HeaderMenuAlign,
 
+    #[knus(child, default = dt_transition_duration(), unwrap(argument))]
+    #[serde(default = "dt_transition_duration")]
+    pub transition_duration: u64,
+    #[knus(child, default, unwrap(argument))]
+    #[serde(default)]
+    pub animation_curve: Curve,
+    #[knus(child, default = dt_hover_transition_duration(), unwrap(argument))]
+    #[serde(default = "dt_hover_transition_duration")]
+    pub hover_transition_duration: u64,
+    #[knus(child, default, unwrap(argument))]
+    #[serde(default)]
+    pub hover_animation_curve: Curve,
+
     #[knus(child, default)]
     #[serde(default)]
     pub header_draw_config: HeaderDrawConfig,
@@ -188,6 +202,10 @@ impl Default for TrayConfig {
             grid_align: Align::default(),
             header_menu_stack: HeaderMenuStack::default(),
             header_menu_align: HeaderMenuAlign::default(),
+            transition_duration: dt_transition_duration(),
+            animation_curve: Curve::default(),
+            hover_transition_duration: dt_hover_transition_duration(),
+            hover_animation_curve: Curve::default(),
             header_draw_config: HeaderDrawConfig::default(),
             menu_draw_config: MenuDrawConfig::default(),
         }
@@ -200,10 +218,17 @@ fn dt_icon_size() -> i32 {
 fn dt_tray_gap() -> i32 {
     2
 }
+fn dt_transition_duration() -> u64 {
+    250
+}
+fn dt_hover_transition_duration() -> u64 {
+    150
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::def::{parse_jsonc, parse_kdl, WidgetConf};
 
     #[test]
     fn test_decode_tray_configs() {
@@ -220,6 +245,10 @@ wrap-box {
         grid-align "center-center"
         header-menu-stack "menu-top"
         header-menu-align "right"
+        transition-duration 320
+        animation-curve "ease-quad"
+        hover-transition-duration 180
+        hover-animation-curve "linear"
         header-draw-config {
             font-pixel-height 25
             text-color "#ff0000"
@@ -264,6 +293,10 @@ wrap-box {
                     tray_config.header_menu_align,
                     HeaderMenuAlign::Right
                 ));
+                assert_eq!(tray_config.transition_duration, 320);
+                assert_eq!(tray_config.animation_curve, Curve::EaseQuad);
+                assert_eq!(tray_config.hover_transition_duration, 180);
+                assert_eq!(tray_config.hover_animation_curve, Curve::Linear);
                 assert_eq!(tray_config.header_draw_config.font_pixel_height, 25);
                 assert_eq!(
                     tray_config.header_draw_config.text_color,
@@ -294,6 +327,67 @@ wrap-box {
             }
         } else {
             panic!("Expected WrapBox");
+        }
+    }
+
+    #[test]
+    fn test_decode_tray_animation_defaults_and_zero_durations() {
+        let kdl_default = r##"wrap-box { edge "bottom"; item "tray"; }"##;
+        let json_default = r##"{"widgets":[{"type":"wrap-box","edge":"bottom","items":[{"type":"tray"}]}]}"##;
+        for root in [parse_kdl(kdl_default).unwrap(), parse_jsonc(json_default).unwrap()] {
+            let WidgetConf::WrapBox(wrap_box) = &root.widgets[0] else {
+                panic!("Expected WrapBox");
+            };
+            let crate::def::widgets::wrapbox::BoxedWidget::Tray(tray_config) =
+                &wrap_box.widget.items[0].widget
+            else {
+                panic!("Expected Tray widget");
+            };
+            assert_eq!(tray_config.transition_duration, 250);
+            assert_eq!(tray_config.animation_curve, Curve::EaseCubic);
+            assert_eq!(tray_config.hover_transition_duration, 150);
+            assert_eq!(tray_config.hover_animation_curve, Curve::EaseCubic);
+        }
+
+        let kdl_custom = r##"
+wrap-box {
+    edge "bottom"
+    item "tray" {
+        transition-duration 0
+        animation-curve "linear"
+        hover-transition-duration 0
+        hover-animation-curve "ease-quad"
+    }
+}
+"##;
+        let json_custom = r##"
+{
+    "widgets": [{
+        "type": "wrap-box",
+        "edge": "bottom",
+        "items": [{
+            "type": "tray",
+            "transition-duration": 0,
+            "animation-curve": "Linear",
+            "hover-transition-duration": 0,
+            "hover-animation-curve": "EaseQuad"
+        }]
+    }]
+}
+"##;
+        for root in [parse_kdl(kdl_custom).unwrap(), parse_jsonc(json_custom).unwrap()] {
+            let WidgetConf::WrapBox(wrap_box) = &root.widgets[0] else {
+                panic!("Expected WrapBox");
+            };
+            let crate::def::widgets::wrapbox::BoxedWidget::Tray(tray_config) =
+                &wrap_box.widget.items[0].widget
+            else {
+                panic!("Expected Tray widget");
+            };
+            assert_eq!(tray_config.transition_duration, 0);
+            assert_eq!(tray_config.animation_curve, Curve::Linear);
+            assert_eq!(tray_config.hover_transition_duration, 0);
+            assert_eq!(tray_config.hover_animation_curve, Curve::EaseQuad);
         }
     }
 }

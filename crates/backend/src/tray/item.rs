@@ -38,7 +38,7 @@ pub struct IconHandle {
     icon: Option<Icon>,
 }
 impl IconHandle {
-    fn new(icon: Option<Icon>) -> Self {
+    pub fn new(icon: Option<Icon>) -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
             icon,

@@ -34,30 +34,89 @@ impl<'a> HeaderDrawArg<'a> {
         tray: &Tray,
         conf: &TrayConfig,
     ) -> ImageSurface {
-        let draw_icon = || {
-            tray.icon.draw_icon(
-                conf.icon_size,
-                conf.icon_theme.as_deref(),
-                tray.icon_theme_path.as_deref(),
-            )
-        };
-        if !tray_state.is_open {
-            return draw_icon();
+        let icon_surf = tray.icon.draw_icon(
+            conf.icon_size,
+            conf.icon_theme.as_deref(),
+            tray.icon_theme_path.as_deref(),
+        );
+        let p = tray_state.open_progress();
+        if p <= 0.0 {
+            return icon_surf;
         }
 
         let Some(title) = tray.title.as_ref().filter(|title| !title.is_empty()) else {
-            return draw_icon();
+            return icon_surf;
         };
 
         let text_surf = self.draw_text(title);
 
         static ICON_TEXT_GAP: i32 = 4;
 
-        combine_horizonal_center(&[draw_icon(), text_surf], Some(ICON_TEXT_GAP))
+        if p >= 1.0 {
+            return combine_horizonal_center(&[icon_surf, text_surf], Some(ICON_TEXT_GAP));
+        }
+
+        let (icon_w, icon_h) = (icon_surf.width(), icon_surf.height());
+        let (text_w, text_h) = (text_surf.width(), text_surf.height());
+        if text_w <= 0 || text_h <= 0 {
+            return icon_surf;
+        }
+
+        let extra_w = ((ICON_TEXT_GAP + text_w) as f64 * p).round() as i32;
+        let target_h = icon_h.max(text_h);
+        let header_h = icon_h + ((target_h - icon_h) as f64 * p).round() as i32;
+        if extra_w <= 0 && header_h == icon_h {
+            return icon_surf;
+        }
+
+        let surf = new_surface((icon_w + extra_w, header_h));
+        let ctx = Context::new(&surf).unwrap();
+        ctx.set_source_surface(&icon_surf, Z, ((header_h - icon_h) / 2) as f64)
+            .unwrap();
+        ctx.paint().unwrap();
+
+        if extra_w > 0 {
+            ctx.save().unwrap();
+            ctx.rectangle(icon_w as f64, Z, extra_w as f64, header_h as f64);
+            ctx.clip();
+            ctx.set_source_surface(
+                &text_surf,
+                (icon_w + ICON_TEXT_GAP) as f64,
+                ((header_h - text_h) / 2) as f64,
+            )
+            .unwrap();
+            ctx.paint_with_alpha(p).unwrap();
+            ctx.restore().unwrap();
+        }
+
+        surf
     }
     fn draw_text(&self, text: &str) -> ImageSurface {
         draw_text(text, self.text_conf).to_image_surface()
     }
+}
+
+pub fn apply_presence_transition(src: &ImageSurface, progress: f64) -> ImageSurface {
+    let p = progress.clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return src.clone();
+    }
+    let full_w = src.width();
+    let full_h = src.height();
+    if full_w <= 0 || full_h <= 0 || p <= 0.0 {
+        return new_surface((0, 0));
+    }
+    let w = (full_w as f64 * p).round() as i32;
+    let h = (full_h as f64 * p).round() as i32;
+    if w <= 0 || h <= 0 {
+        return new_surface((0, 0));
+    }
+    let surf = new_surface((w, h));
+    let ctx = Context::new(&surf).unwrap();
+    ctx.scale(w as f64 / full_w as f64, h as f64 / full_h as f64);
+    ctx.set_source_surface(src, Z, Z).unwrap();
+    ctx.paint_with_alpha(p).unwrap();
+    surf
 }
 
 enum MenuItemDrawResult {
@@ -102,6 +161,10 @@ impl<'a> MenuDrawArg<'a> {
         menu_state: &MenuState,
         conf: &TrayConfig,
     ) -> (ImageSurface, Vec<f64>) {
+        if menu.is_empty() {
+            return (new_surface((0, 0)), vec![]);
+        }
+
         // this should be in config, or?
         static MENU_ITEM_BORDER_WIDTH: i32 = 4;
 
@@ -176,13 +239,16 @@ impl<'a> MenuDrawArg<'a> {
                 ctx.rectangle(Z, Z, max_width as f64, height);
                 ctx.fill().unwrap();
                 ctx.restore().unwrap();
-            } else if menu_state.is_hover(menu_item.id) {
-                // hover
-                ctx.save().unwrap();
-                ctx.set_source_rgba(1., 1., 1., 0.2);
-                ctx.rectangle(Z, Z, max_width as f64, height);
-                ctx.fill().unwrap();
-                ctx.restore().unwrap();
+            } else {
+                let hover_opacity = menu_state.hover_opacity(menu_item.id);
+                if hover_opacity > 0.0 {
+                    // hover
+                    ctx.save().unwrap();
+                    ctx.set_source_rgba(1., 1., 1., 0.2 * hover_opacity);
+                    ctx.rectangle(Z, Z, max_width as f64, height);
+                    ctx.fill().unwrap();
+                    ctx.restore().unwrap();
+                }
             }
 
             if index < last_menu_index {
@@ -205,15 +271,14 @@ impl<'a> MenuDrawArg<'a> {
         let mut y_map = vec![];
         let mut y_count = 0.;
         let mut count_y_map = |index, height: i32| {
-            let item_height = if index == 0 {
-                half_line + MENU_ITEM_BORDER_WIDTH as f64 + height as f64
-            } else if index == last_menu_index {
-                size.1 as f64
+            if index == last_menu_index {
+                y_count = size.1 as f64;
+            } else if index == 0 {
+                y_count += half_line + MENU_ITEM_BORDER_WIDTH as f64 + height as f64;
             } else {
-                MENU_ITEM_BORDER_WIDTH as f64 + height as f64
-            };
+                y_count += MENU_ITEM_BORDER_WIDTH as f64 + height as f64;
+            }
 
-            y_count += item_height;
             y_map.push(y_count);
         };
 
