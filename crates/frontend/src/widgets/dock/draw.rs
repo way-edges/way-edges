@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use backend::dock::icons::IconKey;
 use cairo::{Context, ImageSurface, Rectangle, SurfaceType};
@@ -76,6 +76,64 @@ struct CachedText {
 #[derive(Debug, Default)]
 pub(super) struct TextCache(HashMap<TextSlot, CachedText>);
 
+#[derive(Debug)]
+struct Glyph {
+    mask: ImageSurface,
+    left: i32,
+    top: i32,
+}
+
+// Keep only the Cairo mask, not a second copy of every bitmap in Swash.
+#[derive(Debug, Default)]
+pub(super) struct GlyphCache {
+    entries: HashMap<CacheKey, Option<Glyph>>,
+    order: VecDeque<CacheKey>,
+}
+
+impl GlyphCache {
+    const LIMIT: usize = 2048;
+
+    fn get(
+        &mut self,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        key: CacheKey,
+    ) -> Option<&Glyph> {
+        if self.entries.len() == Self::LIMIT && !self.entries.contains_key(&key) {
+            self.entries.remove(&self.order.pop_front().unwrap());
+        }
+        self.entries
+            .entry(key)
+            .or_insert_with(|| {
+                self.order.push_back(key);
+                let image = swash.get_image_uncached(fonts, key)?;
+                if image.data.is_empty() || image.content != cosmic_text::SwashContent::Mask {
+                    return None;
+                }
+                let p = image.placement;
+                let width = p.width as usize;
+                let mut mask =
+                    ImageSurface::create(cairo::Format::A8, p.width as i32, p.height as i32)
+                        .ok()?;
+                let stride = mask.stride() as usize;
+                for (dst, src) in mask
+                    .data()
+                    .ok()?
+                    .chunks_exact_mut(stride)
+                    .zip(image.data.chunks_exact(width))
+                {
+                    dst[..width].copy_from_slice(src);
+                }
+                Some(Glyph {
+                    mask,
+                    left: p.left,
+                    top: p.top,
+                })
+            })
+            .as_ref()
+    }
+}
+
 fn paint_text(
     cache: &mut TextCache,
     slot: TextSlot,
@@ -91,7 +149,7 @@ fn paint_text(
     overflow: TextOverflow,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
-    glyph_cache: &mut HashMap<CacheKey, ImageSurface>,
+    glyph_cache: &mut GlyphCache,
 ) -> () {
     let (x, y, w_limit, h_limit) = (rect.x(), rect.y(), rect.width(), rect.height());
 
@@ -206,47 +264,13 @@ fn paint_text(
                 let line_start_y = (y + center_offset_y) as f32 + run.line_y;
 
                 let physical_glyph = glyph.physical((line_start_x, line_start_y), 1.0);
-                let Some(image) = swash_cache.get_image(font_system, physical_glyph.cache_key)
-                else {
-                    continue;
-                };
-
-                if image.data.is_empty() || image.content != cosmic_text::SwashContent::Mask {
-                    continue;
+                if let Some(glyph) =
+                    glyph_cache.get(font_system, swash_cache, physical_glyph.cache_key)
+                {
+                    let x = (physical_glyph.x + glyph.left) as f64;
+                    let y = (physical_glyph.y - glyph.top) as f64;
+                    cr.mask_surface(&glyph.mask, x, y).unwrap();
                 }
-
-                let gx = (physical_glyph.x + image.placement.left) as f64;
-                let gy = (physical_glyph.y - image.placement.top) as f64;
-
-                let glyph_surface =
-                    glyph_cache
-                        .entry(physical_glyph.cache_key)
-                        .or_insert_with(|| {
-                            let w_i32 = image.placement.width as i32;
-                            let h_i32 = image.placement.height as i32;
-
-                            let mut surface = ImageSurface::create(cairo::Format::A8, w_i32, h_i32)
-                                .expect("Failed to allocate glyph surface");
-
-                            {
-                                let stride = surface.stride() as usize;
-                                let mut data = surface.data().unwrap();
-                                let src = &image.data;
-                                let w = image.placement.width as usize;
-
-                                for row in 0..(image.placement.height as usize) {
-                                    let src_start = row * w;
-                                    let dest_start = row * stride;
-                                    data[dest_start..dest_start + w]
-                                        .copy_from_slice(&src[src_start..src_start + w]);
-                                }
-                            }
-                            surface.mark_dirty();
-                            surface
-                        });
-
-                cr.mask_surface(glyph_surface, gx.round(), gy.round())
-                    .unwrap();
             }
         }
     }
@@ -260,7 +284,7 @@ pub(super) fn paint(
     icon_surface_cache: &HashMap<IconKey, ImageSurface>,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
-    glyph_cache: &mut HashMap<CacheKey, ImageSurface>,
+    glyph_cache: &mut GlyphCache,
     text_cache: &mut TextCache,
 ) {
     text_cache
@@ -601,6 +625,47 @@ mod tests {
     use crate::widgets::dock::layout::measure_text;
 
     #[test]
+    fn glyph_eviction_preserves_rendering_without_a_second_bitmap_cache() {
+        let mut fonts = FontSystem::new();
+        let mut swash = SwashCache::new();
+        let mut glyphs = GlyphCache::default();
+        let mut buffer =
+            cosmic_text::Buffer::new(&mut fonts, cosmic_text::Metrics::new(14.0, 16.0));
+        buffer.set_text(
+            &mut fonts,
+            "A",
+            &cosmic_text::Attrs::new(),
+            cosmic_text::Shaping::Advanced,
+        );
+        let key = buffer.layout_runs().next().unwrap().glyphs[0]
+            .physical((0.0, 0.0), 1.0)
+            .cache_key;
+        let pixels = |glyph: &Glyph| {
+            let mut bytes = Vec::new();
+            glyph
+                .mask
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let original = pixels(glyphs.get(&mut fonts, &mut swash, key).unwrap());
+        for n in 1..=GlyphCache::LIMIT {
+            let variant = CacheKey {
+                font_size_bits: (14.0 + n as f32 / 256.0).to_bits(),
+                ..key
+            };
+            glyphs.get(&mut fonts, &mut swash, variant);
+        }
+        assert_eq!(glyphs.entries.len(), GlyphCache::LIMIT);
+        assert!(!glyphs.entries.contains_key(&key));
+        assert_eq!(
+            pixels(glyphs.get(&mut fonts, &mut swash, key).unwrap()),
+            original
+        );
+        assert!(swash.image_cache.is_empty());
+    }
+
+    #[test]
     fn long_unicode_titles_render_a_visible_ellipsis() {
         let mut fonts = FontSystem::new();
         let expected = "αβγ…";
@@ -628,7 +693,7 @@ mod tests {
                     overflow,
                     &mut fonts,
                     &mut SwashCache::new(),
-                    &mut HashMap::new(),
+                    &mut GlyphCache::default(),
                 );
             }
             let data = surface.data().unwrap().to_vec();
@@ -678,7 +743,7 @@ mod tests {
                     &HashMap::new(),
                     &mut fonts,
                     &mut SwashCache::new(),
-                    &mut HashMap::new(),
+                    &mut GlyphCache::default(),
                     &mut TextCache::default(),
                 );
                 let stride = surface.stride() as usize;
@@ -752,7 +817,7 @@ mod tests {
             &icons,
             &mut fonts,
             &mut SwashCache::new(),
-            &mut HashMap::new(),
+            &mut GlyphCache::default(),
             &mut TextCache::default(),
         );
         let stride = surface.stride() as usize;

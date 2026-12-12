@@ -88,6 +88,69 @@ pub struct DockLayout {
     pub hovered_window: Option<u64>,
 }
 
+// A Dock's font settings are immutable; only the text of a slot can change.
+#[derive(Debug, Hash, PartialEq, Eq)]
+enum WidthSlot {
+    Status,
+    Workspace(u64),
+    Title(u64),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct WidthCache(HashMap<WidthSlot, (String, f64, bool)>);
+
+impl WidthCache {
+    // Slots absent from the last layout have hidden titles. A clipped title can
+    // change without moving its neighbours as long as it still fills the slot.
+    pub fn titles_fit(
+        &mut self,
+        data: &DockData,
+        config: &DockConfig,
+        fonts: &mut FontSystem,
+    ) -> bool {
+        let cfg = &config.windows;
+        for win in &data.windows {
+            let Some((old, width, _)) = self.0.get_mut(&WidthSlot::Title(win.id)) else {
+                continue;
+            };
+            let text = win.title.as_deref().unwrap_or_default();
+            if old == text {
+                continue;
+            }
+            let previous = width.min(cfg.title_width);
+            *width = measure_text(
+                fonts,
+                text,
+                cfg.font_size as f32,
+                cfg.font_family.as_family(),
+            )
+            .0;
+            text.clone_into(old);
+            if previous != width.min(cfg.title_width) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn width(
+        &mut self,
+        slot: WidthSlot,
+        fonts: &mut FontSystem,
+        text: &str,
+        size: f32,
+        family: Family,
+    ) -> f64 {
+        let (old, width, used) = self.0.entry(slot).or_default();
+        *used = true;
+        if old != text {
+            *width = measure_text(fonts, text, size, family).0;
+            text.clone_into(old);
+        }
+        *width
+    }
+}
+
 impl DockLayout {
     pub fn new() -> Self {
         DockLayout {
@@ -99,12 +162,31 @@ impl DockLayout {
         }
     }
 
+    #[cfg(test)]
     pub fn calculate(
+        data: &DockData,
+        config: &DockConfig,
+        icons: &HashMap<IconKey, ImageSurface>,
+        fonts: &mut FontSystem,
+        vertical: bool,
+    ) -> Self {
+        Self::calculate_cached(
+            data,
+            config,
+            icons,
+            fonts,
+            vertical,
+            &mut WidthCache::default(),
+        )
+    }
+
+    pub(super) fn calculate_cached(
         dock_data: &DockData,
         config: &DockConfig,
         icon_surface_cache: &HashMap<IconKey, ImageSurface>,
         font_system: &mut FontSystem,
         is_vertical: bool,
+        widths: &mut WidthCache,
     ) -> Self {
         let dock_border = config.border_width;
         let dm: MarginsF64 = (&config.margins).into();
@@ -143,13 +225,13 @@ impl DockLayout {
             .iter()
             .filter(|window| has_title(window))
             .map(|window| {
-                let width = measure_text(
+                let width = widths.width(
+                    WidthSlot::Title(window.id),
                     font_system,
                     window.title.as_deref().unwrap_or(""),
                     config.windows.font_size as f32,
                     config.windows.font_family.as_family(),
-                )
-                .0;
+                );
                 (window.id, width.min(config.windows.title_width))
             })
             .collect();
@@ -179,13 +261,13 @@ impl DockLayout {
         let status_font = (config.workspaces.font_size as f64 * 0.75)
             .round()
             .max(10.0) as f32;
-        let status_width = measure_text(
+        let status_width = widths.width(
+            WidthSlot::Status,
             font_system,
             "FOCUS",
             status_font,
             config.workspaces.font_family.as_family(),
-        )
-        .0;
+        );
         let groups: Vec<_> = dock_data
             .windows
             .chunk_by(|a, b| a.workspace_id == b.workspace_id)
@@ -200,14 +282,15 @@ impl DockLayout {
                     || workspace.is_some_and(|workspace| workspace.is_focused);
                 let label_width = label
                     .as_deref()
-                    .map(|label| {
-                        measure_text(
+                    .zip(workspace)
+                    .map(|(label, ws)| {
+                        widths.width(
+                            WidthSlot::Workspace(ws.id),
                             font_system,
                             label,
                             header_font,
                             config.workspaces.font_family.as_family(),
                         )
-                        .0
                     })
                     .unwrap_or(0.0);
                 let header_width = label_width
@@ -219,6 +302,7 @@ impl DockLayout {
                 (windows, label, focused, header_width)
             })
             .collect();
+        widths.0.retain(|_, (_, _, used)| std::mem::take(used));
         let header_height = if groups.iter().any(|(_, label, _, _)| label.is_some()) {
             header_font as f64 + 18.0 + config.workspaces.rail_width.max(0.0)
         } else {
@@ -507,6 +591,20 @@ impl DockLayout {
         }
     }
 
+    pub fn update_titles(&mut self, data: &DockData) {
+        for (win, next) in self
+            .workspaces
+            .iter_mut()
+            .flat_map(|ws| &mut ws.windows)
+            .zip(&data.windows)
+        {
+            debug_assert_eq!(win.id, next.id);
+            if win.title != next.title {
+                win.title.clone_from(&next.title);
+            }
+        }
+    }
+
     pub fn same_geometry(&self, other: &Self) -> bool {
         self.rect == other.rect
             && self.selection == other.selection
@@ -531,97 +629,13 @@ impl DockLayout {
             })
     }
 
-    pub fn interpolate(from: &Self, to: &Self, progress: f64) -> Self {
-        let progress = progress.clamp(0.0, 1.0);
-        if progress >= 1.0 {
-            return to.clone();
+    #[cfg(test)]
+    fn interpolate(from: &Self, to: &Self, progress: f64) -> Self {
+        let mut frame = to.clone();
+        if progress < 1.0 {
+            Transition::new(from.clone(), to.clone()).sample(&mut frame, progress);
         }
-        let workspaces: HashMap<_, _> = from.workspaces.iter().map(|ws| (ws.id, ws)).collect();
-        let windows: HashMap<_, _> = from
-            .workspaces
-            .iter()
-            .flat_map(|ws| &ws.windows)
-            .map(|win| (win.id, win))
-            .collect();
-        let mut layout = to.clone();
-        layout.rect = interpolate_rect(from.rect, to.rect, progress);
-        for workspace in &mut layout.workspaces {
-            if let Some(previous) = workspaces.get(&workspace.id) {
-                workspace.rect = interpolate_rect(previous.rect, workspace.rect, progress);
-                workspace.tag_rect =
-                    interpolate_rect(previous.tag_rect, workspace.tag_rect, progress);
-                workspace.tag_text_rect =
-                    interpolate_rect(previous.tag_text_rect, workspace.tag_text_rect, progress);
-                workspace.rail_rect =
-                    interpolate_rect(previous.rail_rect, workspace.rail_rect, progress);
-                if workspace.status_rect.width() > 0.0
-                    && workspace.rail_rect.width()
-                        < workspace.tag_text_rect.width() + workspace.status_rect.width() + 16.0
-                {
-                    workspace.status_rect = Rectangle::new(0.0, 0.0, 0.0, 0.0);
-                }
-                if workspace.status_rect.width() > 0.0 {
-                    workspace.status_rect.set_x(
-                        workspace.rail_rect.x() + workspace.rail_rect.width()
-                            - workspace.status_rect.width(),
-                    );
-                    workspace.status_rect.set_y(
-                        workspace.tag_rect.y()
-                            + (workspace.tag_rect.height() - workspace.status_rect.height()) / 2.0,
-                    );
-                }
-                workspace.separator_rect =
-                    interpolate_rect(previous.separator_rect, workspace.separator_rect, progress);
-            }
-            for window in &mut workspace.windows {
-                if let Some(previous) = windows.get(&window.id) {
-                    let target_rect = window.rect;
-                    let target_icon = window.icon_rect;
-                    let target_title = window.title_rect;
-                    window.rect = interpolate_rect(previous.rect, window.rect, progress);
-                    window.icon_rect =
-                        interpolate_rect(previous.icon_rect, window.icon_rect, progress);
-                    window.title_rect =
-                        if previous.title_rect.width() <= 0.0 && target_title.width() > 0.0 {
-                            Rectangle::new(
-                                window.icon_rect.x() + window.icon_rect.width() + target_title.x()
-                                    - target_icon.x()
-                                    - target_icon.width(),
-                                window.rect.y() + target_title.y() - target_rect.y(),
-                                target_title.width() * progress,
-                                target_title.height(),
-                            )
-                        } else {
-                            interpolate_rect(previous.title_rect, target_title, progress)
-                        };
-                    window.separator_rect =
-                        interpolate_rect(previous.separator_rect, window.separator_rect, progress);
-                }
-            }
-        }
-        layout.selection = match (from.selection, to.selection) {
-            (Some(old), Some(new)) => Some(FocusOutline {
-                rect: interpolate_rect(old.rect, new.rect, progress),
-                marker: match (old.marker, new.marker) {
-                    (Some(a), Some(b)) => Some((
-                        interpolate_value(a.0, b.0, progress),
-                        interpolate_value(a.1, b.1, progress),
-                    )),
-                    (_, target) => target,
-                },
-                opacity: interpolate_value(old.opacity, new.opacity, progress),
-            }),
-            (Some(mut old), None) => {
-                old.opacity *= 1.0 - progress;
-                Some(old)
-            }
-            (None, Some(mut new)) => {
-                new.opacity *= progress;
-                Some(new)
-            }
-            (None, None) => None,
-        };
-        layout
+        frame
     }
 
     pub fn update_hover(&mut self, position: Option<(f64, f64)>) -> bool {
@@ -644,6 +658,122 @@ impl DockLayout {
             .iter()
             .find(|ws| ws.contains(x, y))
             .and_then(|ws| ws.windows.iter().find(|win| win.contains(x, y)))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Transition {
+    source_rect: Rectangle,
+    source_selection: Option<FocusOutline>,
+    workspaces: HashMap<Option<u64>, DockWorkspace>,
+    windows: HashMap<u64, DockWindow>,
+    pub target: DockLayout,
+}
+
+impl Transition {
+    pub fn new(from: DockLayout, target: DockLayout) -> Self {
+        let mut windows = HashMap::new();
+        let workspaces = from
+            .workspaces
+            .into_iter()
+            .map(|mut ws| {
+                windows.extend(
+                    std::mem::take(&mut ws.windows)
+                        .into_iter()
+                        .map(|win| (win.id, win)),
+                );
+                (ws.id, ws)
+            })
+            .collect();
+        Self {
+            source_rect: from.rect,
+            source_selection: from.selection,
+            workspaces,
+            windows,
+            target,
+        }
+    }
+
+    // The frame starts as a copy of the target. Only geometry changes during animation.
+    pub fn sample(&self, layout: &mut DockLayout, progress: f64) {
+        let progress = progress.clamp(0.0, 1.0);
+        layout.rect = interpolate_rect(self.source_rect, self.target.rect, progress);
+        for (workspace, target) in layout.workspaces.iter_mut().zip(&self.target.workspaces) {
+            if let Some(previous) = self.workspaces.get(&workspace.id) {
+                workspace.status_rect = target.status_rect;
+                workspace.rect = interpolate_rect(previous.rect, target.rect, progress);
+                workspace.tag_rect = interpolate_rect(previous.tag_rect, target.tag_rect, progress);
+                workspace.tag_text_rect =
+                    interpolate_rect(previous.tag_text_rect, target.tag_text_rect, progress);
+                workspace.rail_rect =
+                    interpolate_rect(previous.rail_rect, target.rail_rect, progress);
+                if workspace.status_rect.width() > 0.0
+                    && workspace.rail_rect.width()
+                        < workspace.tag_text_rect.width() + workspace.status_rect.width() + 16.0
+                {
+                    workspace.status_rect = Rectangle::new(0.0, 0.0, 0.0, 0.0);
+                }
+                if workspace.status_rect.width() > 0.0 {
+                    workspace.status_rect.set_x(
+                        workspace.rail_rect.x() + workspace.rail_rect.width()
+                            - workspace.status_rect.width(),
+                    );
+                    workspace.status_rect.set_y(
+                        workspace.tag_rect.y()
+                            + (workspace.tag_rect.height() - workspace.status_rect.height()) / 2.0,
+                    );
+                }
+                workspace.separator_rect =
+                    interpolate_rect(previous.separator_rect, target.separator_rect, progress);
+            }
+            for (window, target) in workspace.windows.iter_mut().zip(&target.windows) {
+                if let Some(previous) = self.windows.get(&window.id) {
+                    let target_rect = target.rect;
+                    let target_icon = target.icon_rect;
+                    let target_title = target.title_rect;
+                    window.rect = interpolate_rect(previous.rect, target.rect, progress);
+                    window.icon_rect =
+                        interpolate_rect(previous.icon_rect, target.icon_rect, progress);
+                    window.title_rect =
+                        if previous.title_rect.width() <= 0.0 && target_title.width() > 0.0 {
+                            Rectangle::new(
+                                window.icon_rect.x() + window.icon_rect.width() + target_title.x()
+                                    - target_icon.x()
+                                    - target_icon.width(),
+                                window.rect.y() + target_title.y() - target_rect.y(),
+                                target_title.width() * progress,
+                                target_title.height(),
+                            )
+                        } else {
+                            interpolate_rect(previous.title_rect, target_title, progress)
+                        };
+                    window.separator_rect =
+                        interpolate_rect(previous.separator_rect, target.separator_rect, progress);
+                }
+            }
+        }
+        layout.selection = match (self.source_selection, self.target.selection) {
+            (Some(old), Some(new)) => Some(FocusOutline {
+                rect: interpolate_rect(old.rect, new.rect, progress),
+                marker: match (old.marker, new.marker) {
+                    (Some(a), Some(b)) => Some((
+                        interpolate_value(a.0, b.0, progress),
+                        interpolate_value(a.1, b.1, progress),
+                    )),
+                    (_, target) => target,
+                },
+                opacity: interpolate_value(old.opacity, new.opacity, progress),
+            }),
+            (Some(mut old), None) => {
+                old.opacity *= 1.0 - progress;
+                Some(old)
+            }
+            (None, Some(mut new)) => {
+                new.opacity *= progress;
+                Some(new)
+            }
+            (None, None) => None,
+        };
     }
 }
 
@@ -797,7 +927,7 @@ mod tests {
                 &HashMap::new(),
                 &mut fonts,
                 &mut cosmic_text::SwashCache::new(),
-                &mut HashMap::new(),
+                &mut Default::default(),
                 &mut Default::default(),
             );
             surface.status().unwrap();
@@ -958,7 +1088,11 @@ mod tests {
             if !vertical {
                 assert!(from.selection.unwrap().rect.width() > to.selection.unwrap().rect.width());
             }
-            let halfway = DockLayout::interpolate(&from, &to, 0.5);
+            let mut halfway = to.clone();
+            let transition = Transition::new(from.clone(), to.clone());
+            transition.sample(&mut halfway, 0.1);
+            transition.sample(&mut halfway, 0.5);
+            assert!(halfway.same_geometry(&DockLayout::interpolate(&from, &to, 0.5)));
             let rect = halfway.selection.unwrap().rect;
             let start = from.selection.unwrap().rect;
             let end = to.selection.unwrap().rect;

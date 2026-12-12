@@ -79,8 +79,11 @@ impl NiriManager {
                 }
             });
         }
-        self.notify();
-        self.load_icons();
+        self.notify(Changes {
+            dock: true,
+            icons: true,
+            ..Default::default()
+        });
 
         cb_id
     }
@@ -94,6 +97,7 @@ impl NiriManager {
             self.needs_windows.store(false, Ordering::Relaxed);
             cache.windows.clear();
         }
+        self.sync_icons(&dock_registry);
     }
 
     // ==========================================
@@ -125,44 +129,42 @@ impl NiriManager {
     /// Notifies all registered widgets (workspaces and docks) of updated Niri IPC state.
     /// Performs a single unified read lock on the cache and groups workspaces/windows
     /// by output, avoiding redundant linear searches and vector allocations.
-    pub fn notify(&self) {
+    fn notify(&self, changes: Changes) {
+        if !changes.workspaces && !changes.dock {
+            return;
+        }
         let cache = self.cache.read().unwrap();
         let workspaces_by_output = sort_workspaces_by_outputs(&cache.workspaces);
 
-        // 2. Dispatch to Workspaces
-        let focused_output = cache
-            .workspaces
-            .values()
-            .find(|w| w.is_focused)
-            .and_then(|w| w.output.as_deref());
+        if changes.workspaces {
+            let focused_output = cache
+                .workspaces
+                .values()
+                .find(|w| w.is_focused)
+                .and_then(|w| w.output.as_deref());
 
-        self.workspace_registry
-            .write()
-            .unwrap()
-            .call(|output, conf, focused_only| {
-                if focused_only {
-                    if let Some(focused) = focused_output {
-                        if output != focused {
-                            return None;
-                        }
-                    } else {
+            self.workspace_registry
+                .write()
+                .unwrap()
+                .call(|output, conf, focused_only| {
+                    if focused_only && focused_output != Some(output) {
                         return None;
                     }
-                }
 
-                let wps = workspaces_by_output
-                    .get(output)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
+                    let wps = workspaces_by_output
+                        .get(output)
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]);
 
-                Some(get_workspace_data_from_slice(wps, conf.preserve_empty))
-            });
-
-        if !self.needs_windows.load(Ordering::Relaxed) {
+                    Some(get_workspace_data_from_slice(wps, conf.preserve_empty))
+                });
+        }
+        if !changes.dock || !self.needs_windows.load(Ordering::Relaxed) {
             return;
         }
         let windows_by_output = sort_windows_by_outputs(&cache.workspaces, &cache.windows);
-        self.dock_registry.write().unwrap().call(|output| {
+        let mut registry = self.dock_registry.write().unwrap();
+        registry.call(|output| {
             let wps = workspaces_by_output
                 .get(output)
                 .map(Vec::as_slice)
@@ -173,36 +175,22 @@ impl NiriManager {
                 .unwrap_or_default();
             self.build_dock_data(wps, wins)
         });
+        if changes.icons {
+            self.sync_icons(&registry);
+        }
     }
 
-    /// Iterates over all active windows and registered docks to ensure their icons
-    /// are asynchronously loaded into the shared cache. Called only on window open/change events.
-    pub fn load_icons(&self) {
-        let cache = self.cache.read().unwrap();
-        let dock_registry = self.dock_registry.read().unwrap();
-
-        let workspace_mapped_to_output = map_workspaces_to_outputs(&cache.workspaces);
-
-        for window in cache.windows.values() {
-            if let Some(ws_id) = window.workspace_id {
-                if let Some(&window_output) = workspace_mapped_to_output.get(&ws_id) {
-                    for cb in dock_registry.iter() {
-                        if cb.output == window_output && cb.icon_size > 0 {
-                            let app_id = window.app_id.clone().unwrap_or_default();
-                            let icon_key = IconKey {
-                                app_id,
-                                theme: cb.icon_theme.clone(),
-                                size: cb.icon_size,
-                                fallback: cb.icon_fallback.clone(),
-                            };
-
-                            ensure_icon_loaded(&self.icon_cache, icon_key, |key| {
-                                get_manager().dock_registry.read().unwrap().icon_ready(key);
-                            });
-                        }
-                    }
-                }
-            }
+    // The registry lock keeps the union of all outputs stable through eviction.
+    fn sync_icons(&self, registry: &DockRegistry) {
+        let mut keys = registry.active_icons();
+        self.icon_cache
+            .write()
+            .unwrap()
+            .retain(|key, _| keys.remove(key));
+        for key in keys {
+            ensure_icon_loaded(&self.icon_cache, key, |key| {
+                get_manager().dock_registry.read().unwrap().icon_ready(key);
+            });
         }
     }
 
@@ -491,109 +479,125 @@ async fn start_central_listener_loop(connection: Connection) {
 /// avoiding unnecessary CPU load when no Dock widget is active.
 pub async fn process_event_internal(e: Event) {
     let manager = get_manager();
-    let load_icons = manager
+    let changes = manager
         .cache
         .write()
         .unwrap()
         .apply_event(e, manager.needs_windows.load(Ordering::Relaxed));
+    manager.notify(changes);
+}
 
-    manager.notify();
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Changes {
+    workspaces: bool,
+    dock: bool,
+    icons: bool,
+}
 
-    if load_icons {
-        manager.load_icons();
-    }
+// Window geometry and timestamps are noisy; the Dock only consumes ordering and display fields.
+fn same_dock_window(a: &Window, b: &Window) -> bool {
+    a.workspace_id == b.workspace_id
+        && a.app_id == b.app_id
+        && a.title == b.title
+        && a.is_focused == b.is_focused
+        && a.is_floating == b.is_floating
+        && a.is_urgent == b.is_urgent
+        && a.layout.pos_in_scrolling_layout == b.layout.pos_in_scrolling_layout
 }
 
 impl DataCache {
-    fn apply_event(&mut self, e: Event, needs_windows: bool) -> bool {
-        let cache = self;
-        let mut load_icons = false;
+    fn apply_event(&mut self, e: Event, needs_windows: bool) -> Changes {
+        let mut dirty = Changes::default();
         match e {
             Event::WorkspacesChanged { workspaces } => {
-                cache.workspaces.clear();
-                cache
-                    .workspaces
-                    .extend(workspaces.into_iter().map(|w| (w.id, w)));
-                load_icons = needs_windows;
+                let next = workspaces.into_iter().map(|w| (w.id, w)).collect();
+                if self.workspaces != next {
+                    self.workspaces = next;
+                    dirty.workspaces = true;
+                    dirty.dock = needs_windows;
+                    dirty.icons = needs_windows;
+                }
             }
             Event::WorkspaceActivated { id, focused } => {
-                if let Some(output) = cache.workspaces.get(&id).map(|w| w.output.clone()) {
-                    for (ws_id, ws) in cache.workspaces.iter_mut() {
+                if let Some(output) = self.workspaces.get(&id).map(|w| w.output.clone()) {
+                    for (&ws_id, ws) in &mut self.workspaces {
+                        let before = (ws.is_focused, ws.is_active);
                         if focused {
-                            ws.is_focused = *ws_id == id;
+                            ws.is_focused = ws_id == id;
                         }
                         if ws.output == output {
-                            ws.is_active = *ws_id == id;
+                            ws.is_active = ws_id == id;
                             if !ws.is_active {
                                 ws.is_focused = false;
                             }
                         }
+                        dirty.workspaces |= before != (ws.is_focused, ws.is_active);
                     }
+                    dirty.dock = dirty.workspaces && needs_windows;
                 }
             }
             Event::WorkspaceActiveWindowChanged {
                 workspace_id,
                 active_window_id,
             } => {
-                if let Some(workspace) = cache.workspaces.get_mut(&workspace_id) {
-                    workspace.active_window_id = active_window_id;
+                if let Some(ws) = self.workspaces.get_mut(&workspace_id) {
+                    dirty.workspaces = ws.active_window_id != active_window_id;
+                    ws.active_window_id = active_window_id;
                 }
             }
+            _ if !needs_windows => {}
             Event::WindowsChanged { windows } => {
-                if needs_windows {
-                    cache.windows.clear();
-                    cache.windows.extend(windows.into_iter().map(|w| (w.id, w)));
-                    load_icons = true;
-                }
+                let next: BTreeMap<_, _> = windows.into_iter().map(|w| (w.id, w)).collect();
+                dirty.dock = next.len() != self.windows.len()
+                    || next.iter().any(|(id, w)| {
+                        self.windows
+                            .get(id)
+                            .is_none_or(|old| !same_dock_window(old, w))
+                    });
+                dirty.icons = dirty.dock;
+                self.windows = next;
             }
             Event::WindowOpenedOrChanged { window } => {
-                if needs_windows {
-                    if window.is_focused {
-                        cache
-                            .windows
-                            .values_mut()
-                            .for_each(|w| w.is_focused = false);
+                let old = self.windows.get(&window.id);
+                dirty.icons = old.is_none_or(|old| {
+                    old.app_id != window.app_id || old.workspace_id != window.workspace_id
+                });
+                dirty.dock = old.is_none_or(|old| !same_dock_window(old, &window));
+                if window.is_focused && !old.is_some_and(|old| old.is_focused) {
+                    for w in self.windows.values_mut() {
+                        w.is_focused = false;
                     }
-                    load_icons = cache.windows.get(&window.id).is_none_or(|old| {
-                        old.app_id != window.app_id || old.workspace_id != window.workspace_id
-                    });
-                    cache.windows.insert(window.id, window);
                 }
+                self.windows.insert(window.id, window);
             }
             Event::WindowClosed { id } => {
-                if needs_windows {
-                    cache.windows.remove(&id);
-                }
+                dirty.dock = self.windows.remove(&id).is_some();
+                dirty.icons = dirty.dock;
             }
             Event::WindowFocusChanged { id } => {
-                if needs_windows {
-                    for (win_id, win) in cache.windows.iter_mut() {
-                        win.is_focused = Some(*win_id) == id;
-                    }
+                for (&win_id, win) in &mut self.windows {
+                    let focused = Some(win_id) == id;
+                    dirty.dock |= win.is_focused != focused;
+                    win.is_focused = focused;
                 }
             }
             Event::WindowUrgencyChanged { id, is_urgent } => {
-                if needs_windows {
-                    if let Some(win) = cache.windows.get_mut(&id) {
-                        if win.is_urgent != is_urgent {
-                            win.is_urgent = is_urgent;
-                        }
-                    }
+                if let Some(win) = self.windows.get_mut(&id) {
+                    dirty.dock = win.is_urgent != is_urgent;
+                    win.is_urgent = is_urgent;
                 }
             }
             Event::WindowLayoutsChanged { changes, .. } => {
-                if needs_windows {
-                    for (id, new_layout) in changes {
-                        if let Some(win) = cache.windows.get_mut(&id) {
-                            if win.layout != new_layout {
-                                win.layout = new_layout;
-                            }
-                        }
+                for (id, layout) in changes {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        dirty.dock |=
+                            win.layout.pos_in_scrolling_layout != layout.pos_in_scrolling_layout;
+                        win.layout = layout;
                     }
                 }
             }
         }
-        load_icons
+        dirty
     }
 }
 
@@ -636,6 +640,97 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_events_and_pixel_resizes_skip_dock_dispatch() {
+        let mut cache = DataCache::default();
+        let win = window(1, 1, true);
+        cache.windows.insert(1, win.clone());
+        let mut layout = win.layout.clone();
+        layout.tile_size.0 += 10.0;
+        for event in [
+            Event::WindowFocusChanged { id: Some(1) },
+            Event::WindowUrgencyChanged {
+                id: 1,
+                is_urgent: false,
+            },
+            Event::WindowClosed { id: 99 },
+            Event::WindowsChanged {
+                windows: vec![win.clone()],
+            },
+            Event::WindowOpenedOrChanged { window: win },
+            Event::WindowLayoutsChanged {
+                changes: vec![(1, layout.clone())],
+                _payload: None,
+            },
+        ] {
+            assert_eq!(cache.apply_event(event, true), Changes::default());
+        }
+        assert_eq!(cache.windows[&1].layout.tile_size, layout.tile_size);
+        layout.pos_in_scrolling_layout = Some((2, 1));
+        let changes = cache.apply_event(
+            Event::WindowLayoutsChanged {
+                changes: vec![(1, layout)],
+                _payload: None,
+            },
+            true,
+        );
+        assert_eq!(
+            changes,
+            Changes {
+                dock: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn icons_live_until_the_last_consumer_disappears() {
+        let manager = NiriManager::new();
+        manager.needs_windows.store(true, Ordering::Relaxed);
+        let mut cache = manager.cache.write().unwrap();
+        let docks = [(1, "A"), (2, "B")].map(|(id, output)| {
+            cache
+                .workspaces
+                .insert(id, workspace(id, 1, output, id == 1));
+            cache.windows.insert(id, window(id, id, id == 1));
+            let (tx, rx) = channel();
+            let cb = manager.dock_registry.write().unwrap().add_cb(DockCB::new(
+                tx,
+                output.into(),
+                16,
+                None,
+                None,
+            ));
+            (cb, rx)
+        });
+        drop(cache);
+        let key = IconKey {
+            app_id: String::new(),
+            size: 16,
+            theme: None,
+            fallback: None,
+        };
+        manager
+            .icon_cache
+            .write()
+            .unwrap()
+            .insert(key.clone(), IconStatus::NotFound);
+        manager.notify(Changes {
+            dock: true,
+            icons: true,
+            workspaces: false,
+        });
+        let changes = manager
+            .cache
+            .write()
+            .unwrap()
+            .apply_event(Event::WindowClosed { id: 1 }, true);
+        manager.notify(changes);
+        assert!(manager.icon_cache.read().unwrap().contains_key(&key));
+        manager.unregister_dock_callback(docks[1].0);
+        assert!(manager.icon_cache.read().unwrap().is_empty());
+    }
+
+    #[test]
     fn icon_completion_refreshes_only_matching_docks_with_the_latest_snapshot() {
         let manager = NiriManager::new();
         manager.needs_windows.store(true, Ordering::Relaxed);
@@ -645,7 +740,11 @@ mod tests {
         win.app_id = Some("app".into());
         cache.windows.insert(10, win.clone());
         win.title = Some("renamed".into());
-        assert!(!cache.apply_event(Event::WindowOpenedOrChanged { window: win }, true));
+        assert!(
+            !cache
+                .apply_event(Event::WindowOpenedOrChanged { window: win }, true)
+                .icons
+        );
         drop(cache);
 
         let receivers = [("A", 16), ("A", 32), ("B", 16)].map(|(output, size)| {
@@ -659,9 +758,17 @@ mod tests {
             ));
             rx
         });
-        manager.notify();
+        manager.notify(Changes {
+            workspaces: true,
+            dock: true,
+            icons: false,
+        });
         let initial = receivers.each_ref().map(|rx| rx.try_recv().unwrap());
-        manager.notify();
+        manager.notify(Changes {
+            workspaces: true,
+            dock: true,
+            icons: false,
+        });
         manager.dock_registry.read().unwrap().icon_ready(&IconKey {
             app_id: "app".into(),
             size: 16,
@@ -790,10 +897,18 @@ mod tests {
             },
             false,
         );
-        manager.notify();
+        manager.notify(Changes {
+            workspaces: true,
+            dock: true,
+            icons: false,
+        });
         assert_eq!(receivers[0].try_recv().unwrap().focus, 0);
         assert_eq!(receivers[1].try_recv().unwrap().focus, -1);
-        manager.notify();
+        manager.notify(Changes {
+            workspaces: true,
+            dock: true,
+            icons: false,
+        });
         assert!(receivers
             .iter()
             .all(|receiver| receiver.try_recv().is_err()));

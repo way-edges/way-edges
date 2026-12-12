@@ -30,7 +30,7 @@ pub struct IconKey {
 #[derive(Clone, Debug)]
 pub enum IconStatus {
     /// Icon lookup/rasterization is in progress on a background thread.
-    Loading,
+    Loading(Arc<()>),
     /// Icon has been successfully rasterized into pre-multiplied BGRA pixels.
     Ready {
         pixels: Arc<[u8]>,
@@ -54,33 +54,30 @@ pub fn ensure_icon_loaded(
     icon_key: IconKey,
     on_ready: impl FnOnce(&IconKey) + Send + Sync + 'static,
 ) {
-    let needs_load = {
-        let cache = icon_cache.read().unwrap();
-        !cache.contains_key(&icon_key)
-    };
-
-    if needs_load {
+    let ticket = Arc::new(());
+    {
+        let mut cache = icon_cache.write().unwrap();
+        let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(icon_key.clone()) else {
+            return;
+        };
+        slot.insert(IconStatus::Loading(ticket.clone()));
+    }
+    let cache = Arc::clone(icon_cache);
+    get_backend_runtime_handle().spawn(async move {
+        let status = load_and_rasterize_icon_async(&icon_key).await;
+        let ready = matches!(status, IconStatus::Ready { .. });
         {
-            let mut cache = icon_cache.write().unwrap();
-            // Double-check after acquiring write lock to avoid duplicate spawns.
-            if cache.contains_key(&icon_key) {
+            let mut cache = cache.write().unwrap();
+            // Closing and reopening a window can start another load for the same key.
+            if !matches!(cache.get(&icon_key), Some(IconStatus::Loading(current)) if Arc::ptr_eq(current, &ticket)) {
                 return;
             }
-            cache.insert(icon_key.clone(), IconStatus::Loading);
+            cache.insert(icon_key.clone(), status);
         }
-        let cache_clone = Arc::clone(icon_cache);
-        get_backend_runtime_handle().spawn(async move {
-            let status = load_and_rasterize_icon_async(&icon_key).await;
-            let ready = matches!(status, IconStatus::Ready { .. });
-            cache_clone
-                .write()
-                .unwrap()
-                .insert(icon_key.clone(), status);
-            if ready {
-                on_ready(&icon_key);
-            }
-        });
-    }
+        if ready {
+            on_ready(&icon_key);
+        }
+    });
 }
 
 // ==========================================

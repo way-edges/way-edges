@@ -101,8 +101,18 @@ impl DockRegistry {
     pub fn is_empty(&self) -> bool {
         self.cb.is_empty()
     }
-    pub fn iter(&self) -> std::collections::hash_map::Values<'_, ID, DockCB> {
-        self.cb.values()
+    pub fn active_icons(&self) -> std::collections::HashSet<icons::IconKey> {
+        let mut keys = std::collections::HashSet::new();
+        for cb in self.cb.values().filter(|cb| cb.icon_size > 0) {
+            let Some(data) = &cb.last_data else { continue };
+            keys.extend(data.windows.iter().map(|win| icons::IconKey {
+                app_id: win.app_id.clone().unwrap_or_default(),
+                size: cb.icon_size,
+                theme: cb.icon_theme.clone(),
+                fallback: cb.icon_fallback.clone(),
+            }));
+        }
+        keys
     }
     /// Broadcasts updated dock data to all registered frontends.
     /// Performs a structural comparison (dirty check) against the last sent data.

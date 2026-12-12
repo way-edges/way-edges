@@ -13,34 +13,87 @@ use config::def::widgets::dock::{DockConfig, ShowTitles};
 use cosmic_text::{FontSystem, SwashCache};
 use smithay_client_toolkit::output::OutputInfo;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::WidgetContext;
-use layout::DockLayout;
+use layout::{DockLayout, Transition, WidthCache};
+
+// All Docks on the Wayland event loop share one font database.
+thread_local! {
+    static FONTS: RefCell<FontSystem> = RefCell::new(FontSystem::new());
+}
+
+#[derive(Debug, Default)]
+struct FrameBuffers([Option<ImageSurface>; 2]);
+
+impl FrameBuffers {
+    fn next(&mut self, width: i32, height: i32) -> ImageSurface {
+        // The previous frame is still owned by the widget buffer during redraw.
+        self.0.swap(0, 1);
+        if let Some(surface) = &mut self.0[0] {
+            if surface.width() == width && surface.height() == height {
+                // Cairo grants mutable data only when no external reader holds this frame.
+                if surface.data().map(|mut data| data.fill(0)).is_ok() {
+                    return surface.clone();
+                }
+            }
+        }
+        let surface = ImageSurface::create(Format::ARgb32, width, height)
+            .expect("Failed to allocate dock surface");
+        self.0[0] = Some(surface.clone());
+        surface
+    }
+}
 
 #[derive(Debug, Default)]
 struct DockState {
     data: Arc<DockData>,
     layout_dirty: bool,
+    titles_dirty: bool,
     icons_dirty: bool,
+}
+
+impl DockState {
+    fn receive(&mut self, next: Arc<DockData>) {
+        if Arc::ptr_eq(&self.data, &next) {
+            self.icons_dirty = true;
+            return;
+        }
+        let same_items = self.data.windows.len() == next.windows.len()
+            && self.data.windows.iter().zip(&next.windows).all(|(a, b)| {
+                a.id == b.id && a.workspace_id == b.workspace_id && a.app_id == b.app_id
+            });
+        self.icons_dirty |= !same_items;
+        self.layout_dirty |= !same_items
+            || self.data.workspaces != next.workspaces
+            || self
+                .data
+                .windows
+                .iter()
+                .zip(&next.windows)
+                .any(|(a, b)| a.is_focused != b.is_focused);
+        self.titles_dirty = !self.layout_dirty;
+        self.data = next;
+    }
 }
 
 #[derive(Debug)]
 pub struct DockCtx {
     pub config: DockConfig,
     pub last_layout: DockLayout,
-    transition: Option<(DockLayout, DockLayout)>,
+    transition: Option<Transition>,
+    widths: WidthCache,
+    frames: FrameBuffers,
     text_cache: draw::TextCache,
     layout_transition: ToggleAnimationRc,
     hover_transition: ToggleAnimationRc,
     hover: hover::HoverState,
-    pub font_system: FontSystem,
     pub swash_cache: SwashCache,
     pub icon_surface_cache: HashMap<IconKey, ImageSurface>,
-    pub glyph_cache: HashMap<cosmic_text::CacheKey, ImageSurface>,
+    glyph_cache: draw::GlyphCache,
     dock_data: Rc<RefCell<DockState>>,
     pub handler: DockHandler,
     pub is_vertical: bool,
@@ -58,14 +111,19 @@ impl DockCtx {
         {
             return false;
         }
+        let active: HashSet<_> = windows
+            .iter()
+            .map(|win| win.app_id.as_deref().unwrap_or_default())
+            .collect();
+        self.icon_surface_cache
+            .retain(|key, _| active.contains(key.app_id.as_str()));
         let mut resized = false;
         let backend_cache = self.handler.icon_cache().read().unwrap();
         let config = &self.config.windows;
 
-        for win in windows {
-            let app_id = win.app_id.clone().unwrap_or_default();
+        for app_id in active {
             let key = IconKey {
-                app_id,
+                app_id: app_id.to_owned(),
                 theme: config.icon_theme.clone(),
                 size: config.icon_size as u32,
                 fallback: config.icon_fallback.clone(),
@@ -103,30 +161,42 @@ impl DockCtx {
         resized
     }
 
-    fn update_layout(&mut self) {
+    fn update_layout(&mut self, fonts: &mut FontSystem) {
         let state = self.dock_data.clone();
         let mut state = state.borrow_mut();
         if std::mem::take(&mut state.icons_dirty) && self.reconcile_icons(&state.data.windows) {
             state.layout_dirty = true;
         }
+        if std::mem::take(&mut state.titles_dirty) && !state.layout_dirty {
+            if self.widths.titles_fit(&state.data, &self.config, fonts) {
+                self.last_layout.update_titles(&state.data);
+                if let Some(transition) = &mut self.transition {
+                    transition.target.update_titles(&state.data);
+                }
+            } else {
+                state.layout_dirty = true;
+            }
+        }
         if std::mem::take(&mut state.layout_dirty) {
             let data = &state.data;
             self.focus_requests.reconcile(&data.windows);
-            let target = DockLayout::calculate(
+            let target = DockLayout::calculate_cached(
                 data,
                 &self.config,
                 &self.icon_surface_cache,
-                &mut self.font_system,
+                fonts,
                 self.is_vertical,
+                &mut self.widths,
             );
             let previous = self
                 .transition
                 .as_ref()
-                .map_or(&self.last_layout, |(_, to)| to);
+                .map_or(&self.last_layout, |transition| &transition.target);
             if target.same_geometry(previous) {
                 // Title or icon changes can arrive while geometry is still moving.
-                if let Some((_, to)) = &mut self.transition {
-                    *to = target;
+                if let Some(transition) = &mut self.transition {
+                    self.last_layout = target.clone();
+                    transition.target = target;
                 } else {
                     self.last_layout = target;
                 }
@@ -135,26 +205,23 @@ impl DockCtx {
                 self.last_layout = target;
             } else {
                 self.layout_transition.borrow_mut().restart();
-                let from = std::mem::replace(&mut self.last_layout, DockLayout::new());
-                self.transition = Some((from, target));
+                let from = std::mem::replace(&mut self.last_layout, target.clone());
+                self.transition = Some(Transition::new(from, target));
             }
         }
 
-        if let Some((from, to)) = self.transition.take() {
+        if let Some(transition) = &self.transition {
             let progress = self.layout_transition.borrow().progress_abs();
             if progress >= 1.0 {
-                self.last_layout = to;
+                self.last_layout = self.transition.take().unwrap().target;
             } else {
-                self.last_layout = DockLayout::interpolate(&from, &to, progress);
-                self.transition = Some((from, to));
+                transition.sample(&mut self.last_layout, progress);
             }
         }
     }
-}
 
-impl WidgetContext for DockCtx {
-    fn redraw(&mut self) -> ImageSurface {
-        self.update_layout();
+    fn render(&mut self, fonts: &mut FontSystem) -> ImageSurface {
+        self.update_layout(fonts);
         self.last_layout.update_hover(self.pointer_position);
         let progress = self.hover_transition.borrow().progress_abs();
         if self
@@ -173,25 +240,27 @@ impl WidgetContext for DockCtx {
             window.hover_opacity = self.hover.opacity(window.id, progress);
         }
 
-        // Allocate the main ImageSurface for Cairo rendering.
         let width = self.last_layout.rect.width().ceil().max(1.0) as i32;
         let height = self.last_layout.rect.height().ceil().max(1.0) as i32;
-        let surface = ImageSurface::create(Format::ARgb32, width, height)
-            .expect("Failed to allocate dock surface");
-
-        // Draws the dock
+        let surface = self.frames.next(width, height);
         draw::paint(
             &surface,
             &self.last_layout,
             &self.config,
             &self.icon_surface_cache,
-            &mut self.font_system,
+            fonts,
             &mut self.swash_cache,
             &mut self.glyph_cache,
             &mut self.text_cache,
         );
 
         surface
+    }
+}
+
+impl WidgetContext for DockCtx {
+    fn redraw(&mut self) -> ImageSurface {
+        FONTS.with_borrow_mut(|fonts| self.render(fonts))
     }
 
     fn on_mouse_event(&mut self, _data: &MouseStateData, event: MouseEvent) -> bool {
@@ -289,13 +358,7 @@ pub fn init_widget(
     let sender = builder.make_redraw_channel(move |_app, msg: Arc<DockData>| {
         if let Some(data) = dock_data_weak.upgrade() {
             let mut state = data.borrow_mut();
-            state.icons_dirty = true;
-            // Icon completions resend the current snapshot. Preserve any pending layout change.
-            if Arc::ptr_eq(&state.data, &msg) {
-                return;
-            }
-            state.layout_dirty = true;
-            state.data = msg;
+            state.receive(msg);
             if focus_changes.update(&state.data) {
                 if let Some(ping) = &pop_ping {
                     ping.ping();
@@ -333,14 +396,86 @@ pub fn init_widget(
         layout_transition,
         hover_transition,
         hover: hover::HoverState::default(),
-        font_system: cosmic_text::FontSystem::new(),
+        widths: WidthCache::default(),
+        frames: FrameBuffers::default(),
         swash_cache: cosmic_text::SwashCache::new(),
         icon_surface_cache: HashMap::new(),
-        glyph_cache: HashMap::new(),
+        glyph_cache: draw::GlyphCache::default(),
         dock_data,
         handler,
         is_vertical,
         focus_requests: focus::FocusRequests::default(),
         pointer_position: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_frames_are_clear_and_never_overwrite_outstanding_readers() {
+        let mut frames = FrameBuffers::default();
+        let first = frames.next(12, 10);
+        let ptr = first.to_raw_none();
+        let cr = cairo::Context::new(&first).unwrap();
+        cr.set_source_rgb(1.0, 0.0, 0.0);
+        cr.paint().unwrap();
+        drop(cr);
+        drop(first);
+        let held = frames.next(12, 10);
+        let reused = frames.next(12, 10);
+        assert_eq!(reused.to_raw_none(), ptr);
+        reused
+            .with_data(|data| assert!(data.iter().all(|b| *b == 0)))
+            .unwrap();
+        assert_ne!(frames.next(12, 10).to_raw_none(), held.to_raw_none());
+        assert_eq!(frames.next(24, 10).width(), 24);
+    }
+
+    #[test]
+    fn title_changes_coalesce_with_icon_completion_and_focus_changes() {
+        let mut data = DockData::default();
+        data.windows.push(backend::dock::DockWindowData {
+            id: 1,
+            workspace_id: Some(1),
+            app_id: None,
+            title: Some("a long title".into()),
+            is_focused: true,
+            is_floating: false,
+            is_urgent: false,
+        });
+        let mut state = DockState {
+            data: Arc::new(data.clone()),
+            ..Default::default()
+        };
+        let mut cfg = DockConfig::default();
+        cfg.windows.show_titles = ShowTitles::Always;
+        cfg.windows.title_width = 12.0;
+        let mut fonts = FontSystem::new();
+        let mut widths = WidthCache::default();
+        let mut frame = DockLayout::calculate_cached(
+            &data,
+            &cfg,
+            &HashMap::new(),
+            &mut fonts,
+            false,
+            &mut widths,
+        );
+        data.windows[0].title = Some("another long title".into());
+        let next = Arc::new(data.clone());
+        state.receive(next.clone());
+        assert!(state.titles_dirty && !state.layout_dirty && !state.icons_dirty);
+        state.receive(next);
+        assert!(state.titles_dirty && state.icons_dirty && !state.layout_dirty);
+        assert!(widths.titles_fit(&state.data, &cfg, &mut fonts));
+        frame.update_titles(&state.data);
+        assert_eq!(frame.workspaces[0].windows[0].title, data.windows[0].title);
+        data.windows[0].title = None;
+        assert!(!widths.titles_fit(&data, &cfg, &mut fonts));
+        data.windows[0].is_focused = false;
+        state.receive(Arc::new(data));
+        state.receive(state.data.clone());
+        assert!(state.layout_dirty && !state.titles_dirty);
     }
 }
