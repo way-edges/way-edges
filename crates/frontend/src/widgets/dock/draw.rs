@@ -55,7 +55,30 @@ enum TextOverflow {
     Ellipsis,
 }
 
+// Each slot has fixed typography for the lifetime of this Dock config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TextSlot {
+    Workspace(Option<u64>),
+    Status,
+    Icon(u64),
+    Title(u64),
+}
+
+#[derive(Debug)]
+struct CachedText {
+    text: String,
+    width: f64,
+    height: f64,
+    buffer: cosmic_text::Buffer,
+    used: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct TextCache(HashMap<TextSlot, CachedText>);
+
 fn paint_text(
+    cache: &mut TextCache,
+    slot: TextSlot,
     cr: &Context,
     text: &str,
     rect: &Rectangle,
@@ -81,32 +104,52 @@ fn paint_text(
     cr.clip();
 
     let font_height = font_size as f64 * line_height;
-    let mut buffer = cosmic_text::Buffer::new(
-        font_system,
-        cosmic_text::Metrics::new(font_size as f32, font_height as f32),
-    );
+    let width = if wrap || matches!(overflow, TextOverflow::Ellipsis) {
+        w_limit
+    } else {
+        0.0
+    };
+    let mut shape = || {
+        let mut buffer = cosmic_text::Buffer::new(
+            font_system,
+            cosmic_text::Metrics::new(font_size as f32, font_height as f32),
+        );
 
-    let buffer_width = if wrap { Some(w_limit as f32) } else { None };
-    buffer.set_size(font_system, buffer_width, Some(h_limit as f32));
+        let buffer_width = if wrap { Some(w_limit as f32) } else { None };
+        buffer.set_size(font_system, buffer_width, Some(h_limit as f32));
 
-    let attrs = cosmic_text::Attrs::new().family(*font_family);
-    buffer.set_text(font_system, text, &attrs, cosmic_text::Shaping::Advanced);
-    buffer.shape_until_scroll(font_system, true);
+        let attrs = cosmic_text::Attrs::new().family(*font_family);
+        buffer.set_text(font_system, text, &attrs, cosmic_text::Shaping::Advanced);
+        buffer.shape_until_scroll(font_system, true);
 
-    if !wrap
-        && matches!(overflow, TextOverflow::Ellipsis)
-        && buffer.layout_runs().any(|run| run.line_w > w_limit as f32)
-    {
-        let boundaries: Vec<_> = text
-            .char_indices()
-            .map(|(offset, _)| offset)
-            .chain(std::iter::once(text.len()))
-            .collect();
-        let mut low = 0;
-        let mut high = boundaries.len() - 1;
-        while low < high {
-            let middle = (low + high + 1) / 2;
-            let candidate = format!("{}…", &text[..boundaries[middle]]);
+        if !wrap
+            && matches!(overflow, TextOverflow::Ellipsis)
+            && buffer.layout_runs().any(|run| run.line_w > w_limit as f32)
+        {
+            let boundaries: Vec<_> = text
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            let mut low = 0;
+            let mut high = boundaries.len() - 1;
+            while low < high {
+                let middle = (low + high + 1) / 2;
+                let candidate = format!("{}…", &text[..boundaries[middle]]);
+                buffer.set_text(
+                    font_system,
+                    &candidate,
+                    &attrs,
+                    cosmic_text::Shaping::Advanced,
+                );
+                buffer.shape_until_scroll(font_system, true);
+                if buffer.layout_runs().all(|run| run.line_w <= w_limit as f32) {
+                    low = middle;
+                } else {
+                    high = middle - 1;
+                }
+            }
+            let candidate = format!("{}…", &text[..boundaries[low]]);
             buffer.set_text(
                 font_system,
                 &candidate,
@@ -114,21 +157,29 @@ fn paint_text(
                 cosmic_text::Shaping::Advanced,
             );
             buffer.shape_until_scroll(font_system, true);
-            if buffer.layout_runs().all(|run| run.line_w <= w_limit as f32) {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
         }
-        let candidate = format!("{}…", &text[..boundaries[low]]);
-        buffer.set_text(
-            font_system,
-            &candidate,
-            &attrs,
-            cosmic_text::Shaping::Advanced,
-        );
-        buffer.shape_until_scroll(font_system, true);
-    }
+
+        CachedText {
+            text: text.to_owned(),
+            width,
+            height: h_limit,
+            buffer,
+            used: true,
+        }
+    };
+    let entry = cache.0.entry(slot);
+    let cached = match entry {
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            let old = entry.get();
+            if old.text != text || old.width != width || old.height != h_limit {
+                entry.insert(shape());
+            }
+            entry.into_mut()
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(shape()),
+    };
+    cached.used = true;
+    let buffer = &cached.buffer;
 
     let max_lines = if wrap {
         ((h_limit / font_height).round() as usize).max(1)
@@ -202,7 +253,7 @@ fn paint_text(
     cr.restore().unwrap();
 }
 
-pub fn paint(
+pub(super) fn paint(
     surface: &ImageSurface,
     layout: &DockLayout,
     config: &DockConfig,
@@ -210,7 +261,11 @@ pub fn paint(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     glyph_cache: &mut HashMap<CacheKey, ImageSurface>,
+    text_cache: &mut TextCache,
 ) {
+    text_cache
+        .0
+        .retain(|_, entry| std::mem::take(&mut entry.used));
     let wk_font_size = config.workspaces.font_size;
     let wk_show_titles = config.workspaces.show_titles;
 
@@ -335,6 +390,8 @@ pub fn paint(
         };
         if wk_show_titles && wksp.tag_name.is_some() && wksp.tag_rect.width() > 0.0 {
             paint_text(
+                text_cache,
+                TextSlot::Workspace(wksp.id),
                 &cr,
                 wksp.tag_name.as_deref().unwrap(),
                 &wksp.tag_text_rect,
@@ -375,6 +432,8 @@ pub fn paint(
         }
         if wksp.status_rect.width() > 0.0 {
             paint_text(
+                text_cache,
+                TextSlot::Status,
                 &cr,
                 "FOCUS",
                 &wksp.status_rect,
@@ -414,27 +473,21 @@ pub fn paint(
             );
 
             if has_icon && win.icon_rect.width() > 0.0 {
-                if win.has_resolved_icon {
-                    if let Some(icon_surface) = icon_surface_cache.get(&win.icon_key) {
-                        cr.save().unwrap();
-                        if icon_surface.type_() == SurfaceType::Image {
-                            cr.set_source_surface(
-                                icon_surface,
-                                win.icon_rect.x(),
-                                win.icon_rect.y(),
-                            )
+                if let Some(icon_surface) = icon_surface_cache.get(&win.icon_key) {
+                    cr.save().unwrap();
+                    if icon_surface.type_() == SurfaceType::Image {
+                        cr.set_source_surface(icon_surface, win.icon_rect.x(), win.icon_rect.y())
                             .unwrap();
-                            cr.paint_with_alpha(icon_opacity).unwrap();
-                        } else {
-                            cairo_set_color(&cr, text_color);
-                            cr.mask_surface(icon_surface, win.icon_rect.x(), win.icon_rect.y())
-                                .unwrap();
-                        }
-                        cr.restore().unwrap();
+                        cr.paint_with_alpha(icon_opacity).unwrap();
+                    } else {
+                        cairo_set_color(&cr, text_color);
+                        cr.mask_surface(icon_surface, win.icon_rect.x(), win.icon_rect.y())
+                            .unwrap();
                     }
+                    cr.restore().unwrap();
                 } else {
                     let char_icon: String = if !win.fallback_char.is_empty() {
-                        win.fallback_char.to_uppercase().clone()
+                        win.fallback_char.to_uppercase()
                     } else {
                         win.title
                             .as_deref()
@@ -445,6 +498,8 @@ pub fn paint(
                     };
 
                     paint_text(
+                        text_cache,
+                        TextSlot::Icon(win.id),
                         &cr,
                         &char_icon,
                         &win.icon_rect,
@@ -480,6 +535,8 @@ pub fn paint(
             }
 
             paint_text(
+                text_cache,
+                TextSlot::Title(win.id),
                 &cr,
                 title,
                 &win.title_rect,
@@ -550,12 +607,15 @@ mod tests {
         let (width, height) =
             measure_text(&mut fonts, expected, 18.0, cosmic_text::Family::Monospace);
         let rect = Rectangle::new(0.0, 0.0, width, height);
+        let mut cache = TextCache::default();
         let mut render = |text: &str, overflow| {
             let mut surface =
                 ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32).unwrap();
             {
                 let cr = Context::new(&surface).unwrap();
                 paint_text(
+                    &mut cache,
+                    TextSlot::Title(1),
                     &cr,
                     text,
                     &rect,
@@ -575,10 +635,10 @@ mod tests {
             assert!(data.iter().any(|byte| *byte > 0));
             data
         };
-        assert_eq!(
-            render("αβγδεζηθ", TextOverflow::Ellipsis),
-            render(expected, TextOverflow::Clip)
-        );
+        let truncated = render("αβγδεζηθ", TextOverflow::Ellipsis);
+        assert_eq!(truncated, render("αβγδεζηθ", TextOverflow::Ellipsis));
+        assert_ne!(truncated, render("δεζηθαβγ", TextOverflow::Ellipsis));
+        assert_eq!(truncated, render(expected, TextOverflow::Clip));
     }
 
     #[test]
@@ -619,6 +679,7 @@ mod tests {
                     &mut fonts,
                     &mut SwashCache::new(),
                     &mut HashMap::new(),
+                    &mut TextCache::default(),
                 );
                 let stride = surface.stride() as usize;
                 let bytes = surface.data().unwrap().to_vec();
@@ -675,7 +736,8 @@ mod tests {
         )]
         .into();
         let mut fonts = FontSystem::new();
-        let layout = DockLayout::calculate(&data, &config, &icons, &mut fonts, false);
+        // Icon finishes loading after layout; painting must pick it up immediately.
+        let layout = DockLayout::calculate(&data, &config, &HashMap::new(), &mut fonts, false);
         let window = &layout.workspaces[0].windows[0];
         let mut surface = ImageSurface::create(
             cairo::Format::ARgb32,
@@ -691,6 +753,7 @@ mod tests {
             &mut fonts,
             &mut SwashCache::new(),
             &mut HashMap::new(),
+            &mut TextCache::default(),
         );
         let stride = surface.stride() as usize;
         let bytes = surface.data().unwrap();

@@ -33,11 +33,9 @@ pub struct DockWindow {
     pub title_rect: Rectangle,
     pub separator_rect: Rectangle,
     pub id: u64,
-    pub app_id: Option<String>,
     pub title: Option<String>,
     pub is_focused: bool,
     pub hover_opacity: f64,
-    pub has_resolved_icon: bool,
     pub icon_key: IconKey,
     pub fallback_char: String,
 }
@@ -382,18 +380,15 @@ impl DockLayout {
                         Rectangle::new(0.0, 0.0, 0.0, 0.0)
                     };
                 let key = icon_key(window);
-                let has_resolved_icon = icon_surface_cache.contains_key(&key);
                 laid_out_windows.push(DockWindow {
                     rect: win_rect,
                     icon_rect,
                     title_rect,
                     separator_rect,
                     id: window.id,
-                    app_id: window.app_id.clone(),
                     title: window.title.clone(),
                     is_focused: window.is_focused,
                     hover_opacity: 0.0,
-                    has_resolved_icon,
                     icon_key: key,
                     fallback_char: config
                         .windows
@@ -541,10 +536,17 @@ impl DockLayout {
         if progress >= 1.0 {
             return to.clone();
         }
+        let workspaces: HashMap<_, _> = from.workspaces.iter().map(|ws| (ws.id, ws)).collect();
+        let windows: HashMap<_, _> = from
+            .workspaces
+            .iter()
+            .flat_map(|ws| &ws.windows)
+            .map(|win| (win.id, win))
+            .collect();
         let mut layout = to.clone();
         layout.rect = interpolate_rect(from.rect, to.rect, progress);
         for workspace in &mut layout.workspaces {
-            if let Some(previous) = from.workspaces.iter().find(|old| old.id == workspace.id) {
+            if let Some(previous) = workspaces.get(&workspace.id) {
                 workspace.rect = interpolate_rect(previous.rect, workspace.rect, progress);
                 workspace.tag_rect =
                     interpolate_rect(previous.tag_rect, workspace.tag_rect, progress);
@@ -572,12 +574,7 @@ impl DockLayout {
                     interpolate_rect(previous.separator_rect, workspace.separator_rect, progress);
             }
             for window in &mut workspace.windows {
-                if let Some(previous) = from
-                    .workspaces
-                    .iter()
-                    .flat_map(|ws| &ws.windows)
-                    .find(|old| old.id == window.id)
-                {
+                if let Some(previous) = windows.get(&window.id) {
                     let target_rect = window.rect;
                     let target_icon = window.icon_rect;
                     let target_title = window.title_rect;
@@ -801,6 +798,7 @@ mod tests {
                 &mut fonts,
                 &mut cosmic_text::SwashCache::new(),
                 &mut HashMap::new(),
+                &mut Default::default(),
             );
             surface.status().unwrap();
         }

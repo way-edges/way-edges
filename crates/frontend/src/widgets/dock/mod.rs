@@ -9,23 +9,31 @@ use crate::wayland::app::WidgetBuilder;
 use backend::dock::icons::{IconKey, IconStatus};
 use backend::dock::{DockCB, DockData, DockHandler};
 use cairo::{Format, ImageSurface};
-use config::def::widgets::dock::DockConfig;
+use config::def::widgets::dock::{DockConfig, ShowTitles};
 use cosmic_text::{FontSystem, SwashCache};
 use smithay_client_toolkit::output::OutputInfo;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::WidgetContext;
 use layout::DockLayout;
 
+#[derive(Debug, Default)]
+struct DockState {
+    data: Arc<DockData>,
+    layout_dirty: bool,
+    icons_dirty: bool,
+}
+
 #[derive(Debug)]
 pub struct DockCtx {
     pub config: DockConfig,
     pub last_layout: DockLayout,
-    layout_from: DockLayout,
-    layout_target: DockLayout,
+    transition: Option<(DockLayout, DockLayout)>,
+    text_cache: draw::TextCache,
     layout_transition: ToggleAnimationRc,
     hover_transition: ToggleAnimationRc,
     hover: hover::HoverState,
@@ -33,7 +41,7 @@ pub struct DockCtx {
     pub swash_cache: SwashCache,
     pub icon_surface_cache: HashMap<IconKey, ImageSurface>,
     pub glyph_cache: HashMap<cosmic_text::CacheKey, ImageSurface>,
-    pub dock_data: Rc<RefCell<DockData>>,
+    dock_data: Rc<RefCell<DockState>>,
     pub handler: DockHandler,
     pub is_vertical: bool,
     focus_requests: focus::FocusRequests,
@@ -44,7 +52,13 @@ impl DockCtx {
     /// RECONCILIATION: Transforms the backend cache (`DockHandler.icon_cache`)
     /// into Cairo `ImageSurface`s and populates the frontend cache (`icon_surface_cache`).
     /// This keeps the UI rendering detached from backend image fetching logic.
-    fn reconcile_icons(&mut self, windows: &[backend::dock::DockWindowData]) {
+    fn reconcile_icons(&mut self, windows: &[backend::dock::DockWindowData]) -> bool {
+        if self.config.windows.show_titles == ShowTitles::Only
+            || self.config.windows.icon_size <= 0.0
+        {
+            return false;
+        }
+        let mut resized = false;
         let backend_cache = self.handler.icon_cache().read().unwrap();
         let config = &self.config.windows;
 
@@ -80,8 +94,59 @@ impl DockCtx {
                         }
                     }
                     surface.mark_dirty();
+                    resized |=
+                        *width as f64 != config.icon_size || *height as f64 != config.icon_size;
                     self.icon_surface_cache.insert(key, surface);
                 }
+            }
+        }
+        resized
+    }
+
+    fn update_layout(&mut self) {
+        let state = self.dock_data.clone();
+        let mut state = state.borrow_mut();
+        if std::mem::take(&mut state.icons_dirty) && self.reconcile_icons(&state.data.windows) {
+            state.layout_dirty = true;
+        }
+        if std::mem::take(&mut state.layout_dirty) {
+            let data = &state.data;
+            self.focus_requests.reconcile(&data.windows);
+            let target = DockLayout::calculate(
+                data,
+                &self.config,
+                &self.icon_surface_cache,
+                &mut self.font_system,
+                self.is_vertical,
+            );
+            let previous = self
+                .transition
+                .as_ref()
+                .map_or(&self.last_layout, |(_, to)| to);
+            if target.same_geometry(previous) {
+                // Title or icon changes can arrive while geometry is still moving.
+                if let Some((_, to)) = &mut self.transition {
+                    *to = target;
+                } else {
+                    self.last_layout = target;
+                }
+            } else if self.last_layout.workspaces.is_empty() {
+                self.transition = None;
+                self.last_layout = target;
+            } else {
+                self.layout_transition.borrow_mut().restart();
+                let from = std::mem::replace(&mut self.last_layout, DockLayout::new());
+                self.transition = Some((from, target));
+            }
+        }
+
+        if let Some((from, to)) = self.transition.take() {
+            let progress = self.layout_transition.borrow().progress_abs();
+            if progress >= 1.0 {
+                self.last_layout = to;
+            } else {
+                self.last_layout = DockLayout::interpolate(&from, &to, progress);
+                self.transition = Some((from, to));
             }
         }
     }
@@ -89,36 +154,7 @@ impl DockCtx {
 
 impl WidgetContext for DockCtx {
     fn redraw(&mut self) -> ImageSurface {
-        let dock_data = self.dock_data.borrow().clone();
-
-        self.focus_requests.reconcile(&dock_data.windows);
-        self.reconcile_icons(&dock_data.windows);
-
-        // Calculate the positions and dimensions of all items based on agnostic data.
-        // The layout module does not know about Niri.
-        let target = DockLayout::calculate(
-            &dock_data,
-            &self.config,
-            &mut self.icon_surface_cache,
-            &mut self.font_system,
-            self.is_vertical,
-        );
-
-        if !target.same_geometry(&self.layout_target) {
-            self.layout_from = if self.last_layout.workspaces.is_empty() {
-                target.clone()
-            } else {
-                self.layout_transition.borrow_mut().restart();
-                self.last_layout.clone()
-            };
-        }
-        self.layout_target = target;
-        self.last_layout = DockLayout::interpolate(
-            &self.layout_from,
-            &self.layout_target,
-            self.layout_transition.borrow().progress_abs(),
-        );
-
+        self.update_layout();
         self.last_layout.update_hover(self.pointer_position);
         let progress = self.hover_transition.borrow().progress_abs();
         if self
@@ -152,6 +188,7 @@ impl WidgetContext for DockCtx {
             &mut self.font_system,
             &mut self.swash_cache,
             &mut self.glyph_cache,
+            &mut self.text_cache,
         );
 
         surface
@@ -203,7 +240,7 @@ impl WidgetContext for DockCtx {
                 }
 
                 let dock_data = self.dock_data.borrow();
-                let windows = &dock_data.windows;
+                let windows = &dock_data.data.windows;
 
                 if windows.is_empty() {
                     return false;
@@ -236,7 +273,10 @@ pub fn init_widget(
     let is_vertical = edge.contains(smithay_client_toolkit::shell::wlr_layer::Anchor::LEFT)
         || edge.contains(smithay_client_toolkit::shell::wlr_layer::Anchor::RIGHT);
 
-    let dock_data = Rc::new(RefCell::new(DockData::default()));
+    let dock_data = Rc::new(RefCell::new(DockState {
+        layout_dirty: true,
+        ..Default::default()
+    }));
     let dock_data_weak = Rc::downgrade(&dock_data);
     let pop_ping = config
         .pop_on_focus_change
@@ -246,11 +286,17 @@ pub fn init_widget(
     // `make_redraw_channel` creates a `calloop::channel` internally.
     // The provided closure runs in the main Wayland Event Loop when data is pushed from the backend.
     // We update the local `RefCell` so that `WidgetContext::redraw()` can draw the new state.
-    let sender = builder.make_redraw_channel(move |_app, msg: DockData| {
+    let sender = builder.make_redraw_channel(move |_app, msg: Arc<DockData>| {
         if let Some(data) = dock_data_weak.upgrade() {
-            let should_pop = focus_changes.update(&msg);
-            *data.borrow_mut() = msg;
-            if should_pop {
+            let mut state = data.borrow_mut();
+            state.icons_dirty = true;
+            // Icon completions resend the current snapshot. Preserve any pending layout change.
+            if Arc::ptr_eq(&state.data, &msg) {
+                return;
+            }
+            state.layout_dirty = true;
+            state.data = msg;
+            if focus_changes.update(&state.data) {
                 if let Some(ping) = &pop_ping {
                     ping.ping();
                 }
@@ -261,7 +307,11 @@ pub fn init_widget(
     let cb = DockCB::new(
         sender,
         output_name,
-        config.windows.icon_size as u32,
+        if config.windows.show_titles == ShowTitles::Only {
+            0
+        } else {
+            config.windows.icon_size as u32
+        },
         config.windows.icon_theme.clone(),
         config.windows.icon_fallback.clone(),
     );
@@ -278,8 +328,8 @@ pub fn init_widget(
     DockCtx {
         config,
         last_layout: DockLayout::new(),
-        layout_from: DockLayout::new(),
-        layout_target: DockLayout::new(),
+        transition: None,
+        text_cache: draw::TextCache::default(),
         layout_transition,
         hover_transition,
         hover: hover::HoverState::default(),

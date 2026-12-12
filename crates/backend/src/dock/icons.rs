@@ -52,7 +52,7 @@ pub enum IconStatus {
 pub fn ensure_icon_loaded(
     icon_cache: &Arc<RwLock<HashMap<IconKey, IconStatus>>>,
     icon_key: IconKey,
-    on_ready: impl Fn() + Send + Sync + 'static,
+    on_ready: impl FnOnce(&IconKey) + Send + Sync + 'static,
 ) {
     let needs_load = {
         let cache = icon_cache.read().unwrap();
@@ -70,8 +70,15 @@ pub fn ensure_icon_loaded(
         }
         let cache_clone = Arc::clone(icon_cache);
         get_backend_runtime_handle().spawn(async move {
-            load_and_rasterize_icon_async(cache_clone, icon_key).await;
-            on_ready();
+            let status = load_and_rasterize_icon_async(&icon_key).await;
+            let ready = matches!(status, IconStatus::Ready { .. });
+            cache_clone
+                .write()
+                .unwrap()
+                .insert(icon_key.clone(), status);
+            if ready {
+                on_ready(&icon_key);
+            }
         });
     }
 }
@@ -82,31 +89,20 @@ pub fn ensure_icon_loaded(
 
 /// Main async entry point for icon loading.
 /// Attempts to find the icon by app_id first, then falls back to the configured
-/// fallback path if provided. Updates the shared cache with the result.
-async fn load_and_rasterize_icon_async(
-    cache_arc: Arc<RwLock<HashMap<IconKey, IconStatus>>>,
-    icon: IconKey,
-) {
-    if let Some((pixels, width, height)) = fetch_icon_pixels(&icon).await {
-        update_cache_status(
-            &cache_arc,
-            icon,
-            IconStatus::Ready {
-                pixels: pixels.into(),
-                width,
-                height,
-                fallback: false,
-            },
-        );
-        return;
+/// fallback path if provided.
+async fn load_and_rasterize_icon_async(icon: &IconKey) -> IconStatus {
+    if let Some((pixels, width, height)) = fetch_icon_pixels(icon).await {
+        return IconStatus::Ready {
+            pixels: pixels.into(),
+            width,
+            height,
+            fallback: false,
+        };
     }
 
     let fallback_str = match &icon.fallback {
         Some(path) if Path::new(path).is_file() => path.clone(),
-        _ => {
-            update_cache_status(&cache_arc, icon, IconStatus::NotFound);
-            return;
-        }
+        _ => return IconStatus::NotFound,
     };
 
     let fb_key = IconKey {
@@ -116,7 +112,7 @@ async fn load_and_rasterize_icon_async(
         fallback: icon.fallback.clone(),
     };
 
-    let status = match fetch_icon_pixels(&fb_key).await {
+    match fetch_icon_pixels(&fb_key).await {
         Some((pixels, width, height)) => IconStatus::Ready {
             pixels: pixels.into(),
             width,
@@ -124,8 +120,7 @@ async fn load_and_rasterize_icon_async(
             fallback: true,
         },
         None => IconStatus::NotFound,
-    };
-    update_cache_status(&cache_arc, icon, status);
+    }
 }
 
 // ==========================================
@@ -217,16 +212,6 @@ async fn fetch_icon_pixels(icon: &IconKey) -> Option<(Vec<u8>, i32, i32)> {
 // ==========================================
 // IMAGE PROCESSING
 // ==========================================
-
-/// Updates a single entry in the icon cache with the given status.
-fn update_cache_status(
-    cache_arc: &Arc<RwLock<HashMap<IconKey, IconStatus>>>,
-    key: IconKey,
-    status: IconStatus,
-) {
-    let mut cache = cache_arc.write().unwrap();
-    cache.insert(key, status);
-}
 
 /// Dispatches image processing based on file extension (SVG vs raster).
 fn process_image_file(path: &Path, size: u32) -> Option<Vec<u8>> {

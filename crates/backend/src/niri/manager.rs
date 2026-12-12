@@ -125,10 +125,9 @@ impl NiriManager {
     /// Notifies all registered widgets (workspaces and docks) of updated Niri IPC state.
     /// Performs a single unified read lock on the cache and groups workspaces/windows
     /// by output, avoiding redundant linear searches and vector allocations.
-    pub fn notify(&self) -> Option<DockData> {
+    pub fn notify(&self) {
         let cache = self.cache.read().unwrap();
         let workspaces_by_output = sort_workspaces_by_outputs(&cache.workspaces);
-        let windows_by_output = sort_windows_by_outputs(&cache.workspaces, &cache.windows);
 
         // 2. Dispatch to Workspaces
         let focused_output = cache
@@ -159,27 +158,21 @@ impl NiriManager {
                 Some(get_workspace_data_from_slice(wps, conf.preserve_empty))
             });
 
-        // Early return in case no dock is active
         if !self.needs_windows.load(Ordering::Relaxed) {
-            return None;
+            return;
         }
-
-        // 5. Dispatch to Docks
-        let mut dock_data = DockData::default();
-        let mut dock_registry = self.dock_registry.write().unwrap();
-
-        dock_registry.call(|output| {
-            let empty_wps = Vec::new();
-            let empty_wins = Vec::new();
-            let wps = workspaces_by_output.get(output).unwrap_or(&empty_wps);
-            let wins = windows_by_output.get(output).unwrap_or(&empty_wins);
-            let data = self.build_dock_data(wps, wins);
-            dock_data = data.clone();
-
-            (data, false)
+        let windows_by_output = sort_windows_by_outputs(&cache.workspaces, &cache.windows);
+        self.dock_registry.write().unwrap().call(|output| {
+            let wps = workspaces_by_output
+                .get(output)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let wins = windows_by_output
+                .get(output)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            self.build_dock_data(wps, wins)
         });
-
-        Some(dock_data)
     }
 
     /// Iterates over all active windows and registered docks to ensure their icons
@@ -194,7 +187,7 @@ impl NiriManager {
             if let Some(ws_id) = window.workspace_id {
                 if let Some(&window_output) = workspace_mapped_to_output.get(&ws_id) {
                     for cb in dock_registry.iter() {
-                        if cb.output == window_output {
+                        if cb.output == window_output && cb.icon_size > 0 {
                             let app_id = window.app_id.clone().unwrap_or_default();
                             let icon_key = IconKey {
                                 app_id,
@@ -203,20 +196,8 @@ impl NiriManager {
                                 fallback: cb.icon_fallback.clone(),
                             };
 
-                            ensure_icon_loaded(&self.icon_cache, icon_key, || {
-                                let manager = get_manager();
-                                let cache = manager.cache.read().unwrap();
-                                manager.dock_registry.write().unwrap().call(|output| {
-                                    let wps = sort_workspaces_by_outputs(&cache.workspaces)
-                                        .remove(output)
-                                        .unwrap_or_default();
-                                    let wins =
-                                        sort_windows_by_outputs(&cache.workspaces, &cache.windows)
-                                            .remove(output)
-                                            .unwrap_or_default();
-
-                                    (manager.build_dock_data(&wps, &wins), true)
-                                });
+                            ensure_icon_loaded(&self.icon_cache, icon_key, |key| {
+                                get_manager().dock_registry.read().unwrap().icon_ready(key);
                             });
                         }
                     }
@@ -573,8 +554,10 @@ impl DataCache {
                             .values_mut()
                             .for_each(|w| w.is_focused = false);
                     }
+                    load_icons = cache.windows.get(&window.id).is_none_or(|old| {
+                        old.app_id != window.app_id || old.workspace_id != window.workspace_id
+                    });
                     cache.windows.insert(window.id, window);
-                    load_icons = true;
                 }
             }
             Event::WindowClosed { id } => {
@@ -650,6 +633,45 @@ mod tests {
                 window_offset_in_tile: (0.0, 0.0),
             },
         }
+    }
+
+    #[test]
+    fn icon_completion_refreshes_only_matching_docks_with_the_latest_snapshot() {
+        let manager = NiriManager::new();
+        manager.needs_windows.store(true, Ordering::Relaxed);
+        let mut cache = manager.cache.write().unwrap();
+        cache.workspaces.insert(1, workspace(1, 1, "A", true));
+        let mut win = window(10, 1, true);
+        win.app_id = Some("app".into());
+        cache.windows.insert(10, win.clone());
+        win.title = Some("renamed".into());
+        assert!(!cache.apply_event(Event::WindowOpenedOrChanged { window: win }, true));
+        drop(cache);
+
+        let receivers = [("A", 16), ("A", 32), ("B", 16)].map(|(output, size)| {
+            let (tx, rx) = calloop::channel::channel();
+            manager.dock_registry.write().unwrap().add_cb(DockCB::new(
+                tx,
+                output.into(),
+                size,
+                None,
+                None,
+            ));
+            rx
+        });
+        manager.notify();
+        let initial = receivers.each_ref().map(|rx| rx.try_recv().unwrap());
+        manager.notify();
+        manager.dock_registry.read().unwrap().icon_ready(&IconKey {
+            app_id: "app".into(),
+            size: 16,
+            theme: None,
+            fallback: None,
+        });
+        let refreshed = receivers[0].try_recv().unwrap();
+        assert!(Arc::ptr_eq(&initial[0], &refreshed));
+        assert_eq!(refreshed.windows[0].title.as_deref(), Some("renamed"));
+        assert!(receivers.iter().all(|rx| rx.try_recv().is_err()));
     }
 
     #[test]

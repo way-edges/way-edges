@@ -1,5 +1,6 @@
 use calloop::channel::Sender;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 pub mod icons;
 pub mod niri;
@@ -43,17 +44,17 @@ pub struct DockData {
 /// and the specific output monitor this dock is tied to.
 /// Also stores the last data sent to enable dirty-checking.
 pub struct DockCB {
-    pub sender: Sender<DockData>,
+    pub sender: Sender<Arc<DockData>>,
     pub output: String,
     pub icon_size: u32,
     pub icon_theme: Option<String>,
     pub icon_fallback: Option<String>,
-    last_data: Option<DockData>,
+    last_data: Option<Arc<DockData>>,
 }
 
 impl DockCB {
     pub fn new(
-        sender: Sender<DockData>,
+        sender: Sender<Arc<DockData>>,
         output: String,
         icon_size: u32,
         icon_theme: Option<String>,
@@ -107,17 +108,37 @@ impl DockRegistry {
     /// Performs a structural comparison (dirty check) against the last sent data.
     /// If the data is identical, the channel message is suppressed, preventing
     /// unnecessary redraws.
-    pub fn call(&mut self, mut data_func: impl FnMut(&str) -> (DockData, bool)) {
-        self.cb.values_mut().for_each(|f| {
-            let (data, force) = data_func(&f.output);
-            if !force && f.last_data.as_ref() == Some(&data) {
-                return;
+    pub fn call(&mut self, mut data_func: impl FnMut(&str) -> DockData) {
+        for cb in self.cb.values_mut() {
+            let data = data_func(&cb.output);
+            if cb.last_data.as_deref() == Some(&data) {
+                continue;
             }
-            f.sender
-                .send(data.clone())
-                .unwrap_or_else(|e| log::error!("Failed to send dock data: {}", e));
-            f.last_data = Some(data);
-        });
+            let data = Arc::new(data);
+            cb.last_data = Some(data.clone());
+            cb.sender
+                .send(data)
+                .unwrap_or_else(|e| log::error!("Failed to send dock data: {e}"));
+        }
+    }
+
+    // Reuse the latest snapshot: icon completion changes pixels, not window state.
+    pub fn icon_ready(&self, key: &icons::IconKey) {
+        for cb in self.cb.values() {
+            let Some(data) = &cb.last_data else { continue };
+            if cb.icon_size == key.size
+                && cb.icon_theme == key.theme
+                && cb.icon_fallback == key.fallback
+                && data
+                    .windows
+                    .iter()
+                    .any(|w| w.app_id.as_deref().unwrap_or_default() == key.app_id)
+            {
+                cb.sender
+                    .send(data.clone())
+                    .unwrap_or_else(|e| log::error!("Failed to refresh dock icon: {e}"));
+            }
+        }
     }
 }
 
