@@ -3,8 +3,8 @@
 /// PNG/JPEG decoding via `image`, and RGBA-to-BGRA pixel format conversion
 /// for Cairo compatibility. It is entirely independent of any Window Manager.
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::path::Path;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use image::imageops::FilterType;
 use resvg::tiny_skia::{Pixmap, Transform};
@@ -124,33 +124,61 @@ async fn load_and_rasterize_icon_async(icon: &IconKey) -> IconStatus {
 // ICON RESOLUTION (FREEDESKTOP)
 // ==========================================
 
-/// Searches for a `.desktop` file matching the given app_id and extracts the
-/// `Icon=` field value from it.
-fn get_icon_from_desktop_file(app_id: &str) -> Option<String> {
-    let mut search_paths = vec![
-        PathBuf::from(format!("/usr/share/applications/{}.desktop", app_id)),
-        PathBuf::from(format!("/usr/local/share/applications/{}.desktop", app_id)),
-    ];
-
-    if let Ok(home) = std::env::var("HOME") {
-        search_paths.push(PathBuf::from(format!(
-            "{}/.local/share/applications/{}.desktop",
-            home, app_id
-        )));
-    }
-
-    for path in search_paths {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("Icon=") {
-                    return Some(trimmed.trim_start_matches("Icon=").to_string());
-                }
-            }
+/// Only read the main entry; desktop actions can have their own icons.
+fn desktop_icon(content: &str) -> Option<(&str, Option<&str>)> {
+    let mut lines = content.lines().map(str::trim);
+    lines.find(|line| *line == "[Desktop Entry]")?;
+    let mut icon = None;
+    let mut class = None;
+    for line in lines.take_while(|line| !line.starts_with('[')) {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "Icon" => icon = Some(value),
+            "StartupWMClass" => class = Some(value),
+            _ => {}
         }
     }
+    Some((icon?, class))
+}
 
-    None
+fn get_icon_from_desktop_file(app_id: &str) -> Option<String> {
+    if app_id.is_empty() || app_id.contains('/') {
+        return None;
+    }
+    let dirs = xdg::BaseDirectories::new();
+    let entry = dirs
+        .find_data_file(format!("applications/{app_id}.desktop"))
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    if let Some((icon, _)) = entry.as_deref().and_then(desktop_icon) {
+        return Some(icon.to_owned());
+    }
+
+    // Some windows use StartupWMClass instead of the desktop file ID.
+    // Scan the XDG directories only on the first miss, across all docks.
+    static CLASS_ICONS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+        let mut icons = HashMap::new();
+        for path in xdg::BaseDirectories::new().list_data_files_once("applications") {
+            if path.extension().is_none_or(|ext| ext != "desktop") || !path.is_file() {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            if let Some((icon, Some(class))) = desktop_icon(&content) {
+                icons
+                    .entry(class.to_owned())
+                    .or_insert_with(|| icon.to_owned());
+            }
+        }
+        icons
+    });
+    CLASS_ICONS.get(app_id).cloned()
 }
 
 /// Fetches the raw BGRA pixel data for the given icon key.
@@ -160,13 +188,14 @@ async fn fetch_icon_pixels(icon: &IconKey) -> Option<(Vec<u8>, i32, i32)> {
     let (app_id, theme, size) = (icon.app_id.to_string(), icon.theme.clone(), icon.size);
 
     tokio::task::spawn_blocking(move || {
+        let load = |path: &Path| {
+            let mut pixels = process_image_file(path, size)?;
+            swizzle_rgba_to_bgra(&mut pixels);
+            Some((pixels, size as i32, size as i32))
+        };
         let path = Path::new(&app_id);
         if path.is_file() {
-            if let Some(mut pixels) = process_image_file(path, size) {
-                swizzle_rgba_to_bgra(&mut pixels);
-                return Some((pixels, size as i32, size as i32));
-            }
-            return None;
+            return load(path);
         }
 
         let (app_id_lower, app_id_short) = generate_search_variants(&app_id);
@@ -185,6 +214,13 @@ async fn fetch_icon_pixels(icon: &IconKey) -> Option<(Vec<u8>, i32, i32)> {
         }
 
         for name in &names_to_try {
+            let path = Path::new(name);
+            if path.is_absolute() {
+                if let Some(image) = load(path) {
+                    return Some(image);
+                }
+                continue;
+            }
             for &size_u16 in &ordered_sizes {
                 let mut builder = freedesktop_icons::lookup(name).with_size(size_u16);
                 if let Some(t) = &theme {
@@ -192,11 +228,8 @@ async fn fetch_icon_pixels(icon: &IconKey) -> Option<(Vec<u8>, i32, i32)> {
                         builder = builder.with_theme(t);
                     }
                 }
-                if let Some(path) = builder.find() {
-                    if let Some(mut pixels) = process_image_file(&path, size) {
-                        swizzle_rgba_to_bgra(&mut pixels);
-                        return Some((pixels, size as i32, size as i32));
-                    }
+                if let Some(image) = builder.find().and_then(|path| load(&path)) {
+                    return Some(image);
                 }
             }
         }
@@ -286,4 +319,26 @@ fn generate_ordered_sizes(target_size: u32) -> Vec<u16> {
         .chain(STANDARD_SIZES[..partition_point].iter().rev())
         .copied()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_class_after_absolute_icon_path() {
+        let entry = "[Desktop Entry]\nIcon=/opt/example/icon.png\nStartupWMClass=org.example.dev\n";
+        assert_eq!(
+            desktop_icon(entry),
+            Some(("/opt/example/icon.png", Some("org.example.dev")))
+        );
+    }
+
+    #[test]
+    fn ignores_action_icons_and_classes() {
+        let entry =
+            "[Desktop Entry]\nIcon=example\n[Desktop Action New]\nIcon=new\nStartupWMClass=other";
+        assert_eq!(desktop_icon(entry), Some(("example", None)));
+        assert_eq!(desktop_icon(&entry.replace("Icon=example", "")), None);
+    }
 }
