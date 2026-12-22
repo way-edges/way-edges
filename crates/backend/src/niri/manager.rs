@@ -249,6 +249,52 @@ impl NiriManager {
         });
     }
 
+    /// Moves `window_id` to `workspace_id` at the 0-based `target_index` among the workspace's
+    /// remaining windows, executing the Niri IPC actions sequentially on one connection.
+    pub fn move_window_to_workspace_position(
+        &self,
+        window_id: u64,
+        workspace_id: u64,
+        target_index: usize,
+    ) {
+        let (workspace_changed, target_col_index) = {
+            let cache = self.cache.read().unwrap();
+            let current_ws = cache.windows.get(&window_id).and_then(|w| w.workspace_id);
+            let workspace_changed = current_ws != Some(workspace_id);
+            let col_index = compute_target_column_index(&cache, window_id, workspace_id, target_index);
+            (workspace_changed, col_index)
+        };
+
+        get_backend_runtime_handle().spawn(async move {
+            let Ok(mut conn) = Connection::make_connection().await else {
+                return;
+            };
+            let _ = conn
+                .push_request(niri_ipc::Request::Action(niri_ipc::Action::FocusWindow {
+                    id: window_id,
+                }))
+                .await;
+            if workspace_changed {
+                let _ = conn
+                    .push_request(niri_ipc::Request::Action(
+                        niri_ipc::Action::MoveWindowToWorkspace {
+                            window_id: Some(window_id),
+                            reference: niri_ipc::WorkspaceReferenceArg::Id(workspace_id),
+                            focus: true,
+                        },
+                    ))
+                    .await;
+            }
+            if let Some(index) = target_col_index {
+                let _ = conn
+                    .push_request(niri_ipc::Request::Action(
+                        niri_ipc::Action::MoveColumnToIndex { index },
+                    ))
+                    .await;
+            }
+        });
+    }
+
     /// Returns a clone of the shared icon cache `Arc` for the dock frontend.
     pub fn icon_cache(&self) -> Arc<RwLock<HashMap<IconKey, IconStatus>>> {
         Arc::clone(&self.icon_cache)
@@ -261,6 +307,30 @@ impl NiriManager {
     ) -> std::sync::RwLockReadGuard<'_, WorkspaceCtx<NiriConf>> {
         self.workspace_registry.read().unwrap()
     }
+}
+
+fn compute_target_column_index(
+    cache: &DataCache,
+    window_id: u64,
+    workspace_id: u64,
+    target_index: usize,
+) -> Option<usize> {
+    let mut remaining: Vec<&Window> = cache
+        .windows
+        .values()
+        .filter(|w| w.workspace_id == Some(workspace_id) && w.id != window_id && !w.is_floating)
+        .collect();
+    if remaining.is_empty() {
+        return None;
+    }
+    remaining.sort_by_key(|w| (w.layout.pos_in_scrolling_layout, w.id));
+    let mut distinct_cols = std::collections::HashSet::new();
+    for win in remaining.iter().take(target_index) {
+        if let Some((col, _)) = win.layout.pos_in_scrolling_layout {
+            distinct_cols.insert(col);
+        }
+    }
+    Some(distinct_cols.len() + 1)
 }
 
 // ==========================================

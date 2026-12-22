@@ -1,4 +1,5 @@
 pub mod draw;
+mod drag;
 mod focus;
 mod hover;
 pub mod layout;
@@ -91,6 +92,7 @@ pub struct DockCtx {
     layout_transition: ToggleAnimationRc,
     hover_transition: ToggleAnimationRc,
     hover: hover::HoverState,
+    drag: drag::DragState,
     pub swash_cache: SwashCache,
     pub icon_surface_cache: HashMap<IconKey, ImageSurface>,
     glyph_cache: draw::GlyphCache,
@@ -164,6 +166,12 @@ impl DockCtx {
     fn update_layout(&mut self, fonts: &mut FontSystem) {
         let state = self.dock_data.clone();
         let mut state = state.borrow_mut();
+        if self
+            .drag
+            .reconcile(&state.data.windows, &state.data.workspaces)
+        {
+            state.layout_dirty = true;
+        }
         if std::mem::take(&mut state.icons_dirty) && self.reconcile_icons(&state.data.windows) {
             state.layout_dirty = true;
         }
@@ -186,6 +194,7 @@ impl DockCtx {
                 &self.icon_surface_cache,
                 fonts,
                 self.is_vertical,
+                self.drag.layout_info(),
                 &mut self.widths,
             );
             let previous = self
@@ -222,7 +231,12 @@ impl DockCtx {
 
     fn render(&mut self, fonts: &mut FontSystem) -> ImageSurface {
         self.update_layout(fonts);
-        self.last_layout.update_hover(self.pointer_position);
+        self.drag
+            .sync_layout_size((self.last_layout.rect.width(), self.last_layout.rect.height()));
+        let hover_pos = (!self.drag.is_active())
+            .then_some(self.pointer_position)
+            .flatten();
+        self.last_layout.update_hover(hover_pos);
         let progress = self.hover_transition.borrow().progress_abs();
         if self
             .hover
@@ -246,6 +260,7 @@ impl DockCtx {
         draw::paint(
             &surface,
             &self.last_layout,
+            self.drag.active(),
             &self.config,
             &self.icon_surface_cache,
             fonts,
@@ -265,34 +280,101 @@ impl WidgetContext for DockCtx {
 
     fn on_mouse_event(&mut self, _data: &MouseStateData, event: MouseEvent) -> bool {
         match event {
-            MouseEvent::Enter(position) | MouseEvent::Motion(position) => {
+            MouseEvent::Enter(position) => {
                 self.pointer_position = Some(position);
-                self.last_layout.update_hover(self.pointer_position)
+                if self.drag.is_active() {
+                    false
+                } else {
+                    self.last_layout.update_hover(self.pointer_position)
+                }
+            }
+            MouseEvent::Motion(position) => {
+                self.pointer_position = Some(position);
+                let outcome =
+                    self.drag
+                        .motion(position, &self.last_layout, self.transition.is_some());
+                if outcome.layout_dirty {
+                    self.dock_data.borrow_mut().layout_dirty = true;
+                }
+                if self.drag.is_active() {
+                    outcome.redraw
+                } else {
+                    self.last_layout.update_hover(self.pointer_position) || outcome.redraw
+                }
             }
             MouseEvent::Leave => {
                 self.pointer_position = None;
-                self.last_layout.update_hover(None)
+                let was_dragging = self.drag.cancel();
+                if was_dragging {
+                    self.dock_data.borrow_mut().layout_dirty = true;
+                }
+                self.last_layout.update_hover(None) || was_dragging
             }
 
             MouseEvent::Press((x, y), button) => {
                 self.pointer_position = Some((x, y));
-                self.last_layout.update_hover(self.pointer_position);
+                let hover_changed = if self.drag.is_active() {
+                    false
+                } else {
+                    self.last_layout.update_hover(self.pointer_position)
+                };
                 let is_left = button == 272;
                 let is_middle = button == 274;
 
-                if let Some(item) = self.last_layout.find_clicked_item(x, y) {
+                if let Some((ws_id, win_idx, item)) =
+                    self.last_layout.find_clicked_item_with_workspace(x, y)
+                {
                     if is_left {
-                        self.focus_requests.request(item.id);
-                        self.handler.focus_window(item.id);
-                        return true;
-                    } else if is_middle {
+                        self.drag.press(
+                            item,
+                            ws_id,
+                            win_idx,
+                            (x, y),
+                            (self.last_layout.rect.width(), self.last_layout.rect.height()),
+                        );
+                        return hover_changed;
+                    } else if is_middle && !self.drag.is_active() {
                         self.handler.close_window(item.id);
                         return true;
+                    }
+                }
+                hover_changed
+            }
+            MouseEvent::Release((x, y), button) => {
+                self.pointer_position = Some((x, y));
+                if button == 272 {
+                    match self.drag.release((x, y), &self.last_layout) {
+                        drag::ReleaseOutcome::Click(id) => {
+                            self.focus_requests.request(id);
+                            self.handler.focus_window(id);
+                            return true;
+                        }
+                        drag::ReleaseOutcome::Drop {
+                            window_id,
+                            target_workspace,
+                            target_index,
+                        } => {
+                            self.handler.move_window_to_workspace(
+                                window_id,
+                                target_workspace,
+                                target_index,
+                            );
+                            self.dock_data.borrow_mut().layout_dirty = true;
+                            return true;
+                        }
+                        drag::ReleaseOutcome::Cancel => {
+                            self.dock_data.borrow_mut().layout_dirty = true;
+                            return true;
+                        }
+                        drag::ReleaseOutcome::None => {}
                     }
                 }
                 false
             }
             MouseEvent::Scroll(h, v) => {
+                if self.drag.is_active() {
+                    return false;
+                }
                 let mut delta = v.discrete;
                 if delta == 0 {
                     delta = h.discrete;
@@ -320,9 +402,8 @@ impl WidgetContext for DockCtx {
                 };
                 drop(dock_data);
                 self.handler.focus_window(window_id);
-                return true;
+                true
             }
-            _ => false,
         }
     }
 }
@@ -339,8 +420,21 @@ pub fn init_widget(
     let output_name = output.name.clone().unwrap_or_default();
 
     let edge = builder.common_config.edge;
-    let is_vertical = edge.contains(smithay_client_toolkit::shell::wlr_layer::Anchor::LEFT)
-        || edge.contains(smithay_client_toolkit::shell::wlr_layer::Anchor::RIGHT);
+    let anchor = edge | builder.common_config.position.unwrap_or(edge);
+    use smithay_client_toolkit::shell::wlr_layer::Anchor;
+    let is_vertical = edge.contains(Anchor::LEFT) || edge.contains(Anchor::RIGHT);
+    let anchor_shift = (
+        match (anchor.contains(Anchor::LEFT), anchor.contains(Anchor::RIGHT)) {
+            (true, false) => 0.0,
+            (false, true) => 1.0,
+            _ => 0.5,
+        },
+        match (anchor.contains(Anchor::TOP), anchor.contains(Anchor::BOTTOM)) {
+            (true, false) => 0.0,
+            (false, true) => 1.0,
+            _ => 0.5,
+        },
+    );
 
     let dock_data = Rc::new(RefCell::new(DockState {
         layout_dirty: true,
@@ -396,6 +490,7 @@ pub fn init_widget(
         layout_transition,
         hover_transition,
         hover: hover::HoverState::default(),
+        drag: drag::DragState::with_anchor_shift(anchor_shift),
         widths: WidthCache::default(),
         frames: FrameBuffers::default(),
         swash_cache: cosmic_text::SwashCache::new(),
@@ -460,6 +555,7 @@ mod tests {
             &HashMap::new(),
             &mut fonts,
             false,
+            None,
             &mut widths,
         );
         data.windows[0].title = Some("another long title".into());

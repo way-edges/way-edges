@@ -6,7 +6,28 @@ use config::def::widgets::dock::{DockConfig, ShowTitles};
 use cosmic_text::{CacheKey, Color, FontSystem, SwashCache};
 use util::color::cairo_set_color;
 
-use super::layout::DockLayout;
+use super::drag::ActiveDrag;
+use super::layout::{DockLayout, DockPlaceholder};
+
+fn scale_alpha(color: Color, factor: f64) -> Color {
+    Color::rgba(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f64 * factor.clamp(0.0, 1.0)).round() as u8,
+    )
+}
+
+fn rounded_rect_path(cr: &Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    let r = radius.clamp(0.0, (w / 2.0).min(h / 2.0).max(0.0));
+    let degrees = std::f64::consts::PI / 180.0;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -90.0 * degrees, 0.0 * degrees);
+    cr.arc(x + w - r, y + h - r, r, 0.0 * degrees, 90.0 * degrees);
+    cr.arc(x + r, y + h - r, r, 90.0 * degrees, 180.0 * degrees);
+    cr.arc(x + r, y + r, r, 180.0 * degrees, 270.0 * degrees);
+    cr.close_path();
+}
 
 fn draw_rounded_rect(
     cr: &Context,
@@ -17,36 +38,94 @@ fn draw_rounded_rect(
     bg_color: Color,
 ) {
     let (x, y, w, h) = (rect.x(), rect.y(), rect.width(), rect.height());
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
 
-    let draw_path = |x: f64, y: f64, w: f64, h: f64, r: f64| {
-        let degrees = std::f64::consts::PI / 180.0;
-        cr.new_sub_path();
-        cr.arc(x + w - r, y + r, r, -90.0 * degrees, 0.0 * degrees);
-        cr.arc(x + w - r, y + h - r, r, 0.0 * degrees, 90.0 * degrees);
-        cr.arc(x + r, y + h - r, r, 90.0 * degrees, 180.0 * degrees);
-        cr.arc(x + r, y + r, r, 180.0 * degrees, 270.0 * degrees);
-        cr.close_path();
-    };
-
-    draw_path(x, y, w, h, radius);
-    cairo_set_color(&cr, bg_color);
+    rounded_rect_path(cr, x, y, w, h, radius);
+    cairo_set_color(cr, bg_color);
     cr.fill().unwrap();
 
-    if border_width > 0.0 {
+    if border_width > 0.0 && w > border_width && h > border_width {
         let half_border = border_width / 2.0;
-        draw_path(
+        rounded_rect_path(
+            cr,
             x + half_border,
             y + half_border,
             w - border_width,
             h - border_width,
-            radius - half_border,
+            (radius - half_border).max(0.0),
         );
         cr.set_line_width(border_width);
-        cairo_set_color(&cr, border_color);
+        cairo_set_color(cr, border_color);
         cr.stroke().unwrap();
     } else {
         cr.new_path();
     }
+}
+
+fn draw_dashed_placeholder(
+    cr: &Context,
+    placeholder: DockPlaceholder,
+    workspace_opacity: f64,
+    config: &DockConfig,
+) {
+    let opacity = (placeholder.opacity * workspace_opacity).clamp(0.0, 1.0);
+    if opacity <= 0.001 {
+        return;
+    }
+    let inset = 2.0;
+    let x = placeholder.rect.x() + inset;
+    let y = placeholder.rect.y() + inset;
+    let w = placeholder.rect.width() - inset * 2.0;
+    let h = placeholder.rect.height() - inset * 2.0;
+    if w <= 4.0 || h <= 4.0 {
+        return;
+    }
+
+    let radius = config.windows.border_radius.max(config.border_radius.min(6.0));
+    let (base_color, fill_alpha, stroke_alpha, line_width, dash): (
+        Color,
+        u8,
+        u8,
+        f64,
+        &[f64],
+    ) = if placeholder.active {
+        (config.workspaces.active_fg_color, 30, 220, 2.0, &[6.0, 4.0])
+    } else {
+        (config.workspaces.fg_color, 12, 115, 1.5, &[5.0, 5.0])
+    };
+    let bg_color = Color::rgba(
+        base_color.r(),
+        base_color.g(),
+        base_color.b(),
+        (fill_alpha as f64 * opacity).round() as u8,
+    );
+    let border_color = Color::rgba(
+        base_color.r(),
+        base_color.g(),
+        base_color.b(),
+        (stroke_alpha as f64 * opacity).round() as u8,
+    );
+
+    rounded_rect_path(cr, x, y, w, h, radius);
+    cairo_set_color(cr, bg_color);
+    cr.fill().unwrap();
+
+    let half = line_width / 2.0;
+    rounded_rect_path(
+        cr,
+        x + half,
+        y + half,
+        (w - line_width).max(0.0),
+        (h - line_width).max(0.0),
+        (radius - half).max(0.0),
+    );
+    cr.set_line_width(line_width);
+    cr.set_dash(dash, 0.0);
+    cairo_set_color(cr, border_color);
+    cr.stroke().unwrap();
+    cr.set_dash(&[], 0.0);
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +141,8 @@ enum TextSlot {
     Status,
     Icon(u64),
     Title(u64),
+    DragIcon,
+    DragTitle,
 }
 
 #[derive(Debug)]
@@ -280,6 +361,7 @@ fn paint_text(
 pub(super) fn paint(
     surface: &ImageSurface,
     layout: &DockLayout,
+    drag: Option<&ActiveDrag>,
     config: &DockConfig,
     icon_surface_cache: &HashMap<IconKey, ImageSurface>,
     font_system: &mut FontSystem,
@@ -313,24 +395,31 @@ pub(super) fn paint(
         config.color,
     );
 
-    for wksp in &layout.workspaces {
+    for wksp in layout.workspaces.iter().chain(&layout.departing_workspaces) {
+        if wksp.opacity <= 0.001 {
+            continue;
+        }
         let (wk_bg_color, wk_border_color) = if wksp.is_focused {
             (
-                config.workspaces.active_bg_color,
-                config.workspaces.active_border_color,
+                scale_alpha(config.workspaces.active_bg_color, wksp.opacity),
+                scale_alpha(config.workspaces.active_border_color, wksp.opacity),
             )
         } else {
-            (config.workspaces.bg_color, config.workspaces.border_color)
+            (
+                scale_alpha(config.workspaces.bg_color, wksp.opacity),
+                scale_alpha(config.workspaces.border_color, wksp.opacity),
+            )
         };
 
         if wksp.separator_rect.width() > 0.0 {
+            let sep_color = scale_alpha(config.workspaces.separator_color, wksp.opacity);
             draw_rounded_rect(
                 &cr,
                 &wksp.separator_rect,
                 config.workspaces.separator_radius,
                 0.0,
-                config.workspaces.separator_color,
-                config.workspaces.separator_color,
+                sep_color,
+                sep_color,
             );
         }
 
@@ -344,17 +433,20 @@ pub(super) fn paint(
         );
 
         for win in &wksp.windows {
-            let (win_bg_color, win_border_color) =
-                (config.windows.bg_color, config.windows.border_color);
+            let (win_bg_color, win_border_color) = (
+                scale_alpha(config.windows.bg_color, wksp.opacity),
+                scale_alpha(config.windows.border_color, wksp.opacity),
+            );
 
             if win.separator_rect.width() > 0.0 {
+                let sep_color = scale_alpha(config.windows.separator_color, wksp.opacity);
                 draw_rounded_rect(
                     &cr,
                     &win.separator_rect,
                     config.windows.separator_radius,
                     0.0,
-                    config.windows.separator_color,
-                    config.windows.separator_color,
+                    sep_color,
+                    sep_color,
                 );
             }
 
@@ -368,13 +460,13 @@ pub(super) fn paint(
                 win_bg_color,
             );
 
-            if win.hover_opacity > 0.0 {
+            if win.hover_opacity > 0.0 && drag.is_none() {
                 let color = config.windows.hover_bg_color;
                 let color = Color::rgba(
                     color.r(),
                     color.g(),
                     color.b(),
-                    (color.a() as f64 * win.hover_opacity.clamp(0.0, 1.0)) as u8,
+                    (color.a() as f64 * win.hover_opacity.clamp(0.0, 1.0) * wksp.opacity) as u8,
                 );
                 draw_rounded_rect(
                     &cr,
@@ -406,12 +498,29 @@ pub(super) fn paint(
         );
     }
 
-    for wksp in &layout.workspaces {
-        let wk_fg_color = if wksp.is_focused {
-            config.workspaces.active_fg_color
-        } else {
-            config.workspaces.fg_color
-        };
+    for wksp in layout.workspaces.iter().chain(&layout.departing_workspaces) {
+        if wksp.opacity <= 0.001 {
+            continue;
+        }
+        let clip_workspace = wksp.opacity < 0.999;
+        if clip_workspace {
+            cr.save().unwrap();
+            cr.rectangle(
+                wksp.rect.x(),
+                wksp.rect.y(),
+                wksp.rect.width().max(0.0),
+                wksp.rect.height().max(0.0),
+            );
+            cr.clip();
+        }
+        let wk_fg_color = scale_alpha(
+            if wksp.is_focused {
+                config.workspaces.active_fg_color
+            } else {
+                config.workspaces.fg_color
+            },
+            wksp.opacity,
+        );
         if wk_show_titles && wksp.tag_name.is_some() && wksp.tag_rect.width() > 0.0 {
             paint_text(
                 text_cache,
@@ -475,19 +584,33 @@ pub(super) fn paint(
         }
 
         for win in &wksp.windows {
-            // Draw the resolved icon or a character fallback.
+            // If an active placeholder sits directly over this dragged window's slot,
+            // let the dashed placeholder represent the slot cleanly.
+            let covered_by_placeholder = win.is_dragged
+                && wksp
+                    .placeholder
+                    .is_some_and(|p| p.active && p.rect == win.rect);
+            if covered_by_placeholder {
+                continue;
+            }
+            let drag_dim = if win.is_dragged { 0.25 } else { 1.0 };
+            let opacity_scale = wksp.opacity * drag_dim;
 
+            // Draw the resolved icon or a character fallback.
             let icon_opacity = if win.is_focused {
                 config.windows.active_icon_opacity
             } else {
                 config.windows.icon_opacity
-            };
+            } * opacity_scale;
 
-            let base_color = if win.is_focused {
-                config.windows.active_fg_color
-            } else {
-                config.windows.fg_color
-            };
+            let base_color = scale_alpha(
+                if win.is_focused {
+                    config.windows.active_fg_color
+                } else {
+                    config.windows.fg_color
+                },
+                opacity_scale,
+            );
 
             let text_color = cosmic_text::Color::rgba(
                 base_color.r(),
@@ -576,6 +699,14 @@ pub(super) fn paint(
                 glyph_cache,
             );
         }
+
+        if let Some(placeholder) = wksp.placeholder {
+            draw_dashed_placeholder(&cr, placeholder, wksp.opacity, config);
+        }
+
+        if clip_workspace {
+            cr.restore().unwrap();
+        }
     }
     if let Some(selection) = layout.selection {
         let alpha_color = |color: Color| {
@@ -615,6 +746,96 @@ pub(super) fn paint(
             cr.line_to(x - 4.0, y);
             cr.close_path();
             cr.fill().unwrap();
+        }
+    }
+
+    if let Some(active_drag) = drag {
+        let ghost = active_drag.ghost_rect();
+        let item = &active_drag.item;
+        let radius = config.windows.border_radius.max(config.border_radius.min(6.0));
+        let bg = Color::rgba(config.color.r(), config.color.g(), config.color.b(), 220);
+        let border = scale_alpha(config.workspaces.active_fg_color, 0.85);
+        draw_rounded_rect(&cr, &ghost, radius, 1.5, border, bg);
+        let tint = scale_alpha(config.workspaces.active_fg_color, 0.08);
+        draw_rounded_rect(&cr, &ghost, radius, 0.0, tint, tint);
+
+        let icon_opacity = config.windows.active_icon_opacity * 0.9;
+        let fg_color = scale_alpha(config.windows.active_fg_color, 0.95);
+        if has_icon && item.icon_size.0 > 0.0 && item.icon_size.1 > 0.0 {
+            let icon_rect = Rectangle::new(
+                ghost.x() + item.icon_offset.0,
+                ghost.y() + item.icon_offset.1,
+                item.icon_size.0,
+                item.icon_size.1,
+            );
+            if let Some(icon_surface) = icon_surface_cache.get(&item.icon_key) {
+                cr.save().unwrap();
+                if icon_surface.type_() == SurfaceType::Image {
+                    cr.set_source_surface(icon_surface, icon_rect.x(), icon_rect.y())
+                        .unwrap();
+                    cr.paint_with_alpha(icon_opacity).unwrap();
+                } else {
+                    cairo_set_color(&cr, fg_color);
+                    cr.mask_surface(icon_surface, icon_rect.x(), icon_rect.y())
+                        .unwrap();
+                }
+                cr.restore().unwrap();
+            } else {
+                let char_icon: String = if !item.fallback_char.is_empty() {
+                    item.fallback_char.to_uppercase()
+                } else {
+                    item.title
+                        .as_deref()
+                        .and_then(|t| t.chars().next())
+                        .unwrap_or('?')
+                        .to_uppercase()
+                        .to_string()
+                };
+                paint_text(
+                    text_cache,
+                    TextSlot::DragIcon,
+                    &cr,
+                    &char_icon,
+                    &icon_rect,
+                    fg_color,
+                    icon_size as i32,
+                    1.0,
+                    &config.windows.font_family.as_family(),
+                    false,
+                    true,
+                    TextOverflow::Clip,
+                    font_system,
+                    swash_cache,
+                    glyph_cache,
+                );
+            }
+        }
+        if item.title_size.0 > 0.0 && item.title_size.1 > 0.0 {
+            if let Some(title) = item.title.as_deref().filter(|t| !t.is_empty()) {
+                let title_rect = Rectangle::new(
+                    ghost.x() + item.title_offset.0,
+                    ghost.y() + item.title_offset.1,
+                    item.title_size.0,
+                    item.title_size.1,
+                );
+                paint_text(
+                    text_cache,
+                    TextSlot::DragTitle,
+                    &cr,
+                    title,
+                    &title_rect,
+                    fg_color,
+                    win_font_size,
+                    win_line_height,
+                    &config.windows.font_family.as_family(),
+                    win_wrap_titles,
+                    false,
+                    TextOverflow::Ellipsis,
+                    font_system,
+                    swash_cache,
+                    glyph_cache,
+                );
+            }
         }
     }
 }
@@ -739,6 +960,7 @@ mod tests {
                 paint(
                     &surface,
                     layout,
+                    None,
                     &config,
                     &HashMap::new(),
                     &mut fonts,
@@ -813,6 +1035,7 @@ mod tests {
         paint(
             &surface,
             &layout,
+            None,
             &config,
             &icons,
             &mut fonts,
@@ -840,5 +1063,96 @@ mod tests {
                     let color = pixel(x, y);
                     ((color >> 16) & 255) > 220 && ((color >> 8) & 255) > 220 && (color & 255) > 220
                 })));
+    }
+
+    #[test]
+    fn drag_paints_dashed_placeholder_and_floating_ghost() {
+        use crate::widgets::dock::drag::{ActiveDrag, DragItem};
+        use crate::widgets::dock::layout::{DragLayoutInfo, DragTarget};
+        use backend::dock::{DockData, DockWindowData, DockWorkspaceData};
+
+        let config = DockConfig::default();
+        let data = DockData {
+            workspaces: [1, 2]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        DockWorkspaceData {
+                            id,
+                            idx: id,
+                            name: None,
+                            output: Some("A".into()),
+                            is_active: id == 1,
+                            is_focused: id == 1,
+                        },
+                    )
+                })
+                .collect(),
+            windows: vec![DockWindowData {
+                id: 1,
+                workspace_id: Some(1),
+                app_id: None,
+                title: Some("Window".into()),
+                is_focused: true,
+                is_floating: false,
+                is_urgent: false,
+            }],
+        };
+        let mut fonts = FontSystem::new();
+        let base = DockLayout::calculate(&data, &config, &HashMap::new(), &mut fonts, false);
+        let win = &base.workspaces[0].windows[0];
+        let layout = DockLayout::calculate_with_drag(
+            &data,
+            &config,
+            &HashMap::new(),
+            &mut fonts,
+            false,
+            Some(DragLayoutInfo {
+                dragged_window_id: 1,
+                target: Some(DragTarget {
+                    workspace_id: 2,
+                    index: 0,
+                }),
+            }),
+        );
+        let ws2_ph = layout.workspaces[1].placeholder.unwrap();
+        let active_drag = ActiveDrag {
+            item: DragItem::from_window(win, Some(1), 0),
+            grab_offset: (10.0, 10.0),
+            raw_pointer: (
+                ws2_ph.rect.x() + ws2_ph.rect.width() / 2.0,
+                ws2_ph.rect.y() + ws2_ph.rect.height() / 2.0,
+            ),
+            pointer: (
+                ws2_ph.rect.x() + ws2_ph.rect.width() / 2.0,
+                ws2_ph.rect.y() + ws2_ph.rect.height() / 2.0,
+            ),
+            press_layout_size: (base.rect.width(), base.rect.height()),
+            target: Some(DragTarget {
+                workspace_id: 2,
+                index: 0,
+            }),
+        };
+        let mut surface = ImageSurface::create(
+            cairo::Format::ARgb32,
+            layout.rect.width().ceil() as i32,
+            layout.rect.height().ceil() as i32,
+        )
+        .unwrap();
+        paint(
+            &surface,
+            &layout,
+            Some(&active_drag),
+            &config,
+            &HashMap::new(),
+            &mut fonts,
+            &mut SwashCache::new(),
+            &mut GlyphCache::default(),
+            &mut TextCache::default(),
+        );
+        surface.status().unwrap();
+        let bytes = surface.data().unwrap();
+        assert!(bytes.iter().any(|&b| b > 0));
     }
 }

@@ -26,6 +26,26 @@ impl From<&NumMargins> for MarginsF64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragTarget {
+    pub workspace_id: u64,
+    /// 0-based insertion index among the non-dragged windows of `workspace_id`.
+    pub index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragLayoutInfo {
+    pub dragged_window_id: u64,
+    pub target: Option<DragTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockPlaceholder {
+    pub rect: Rectangle,
+    pub active: bool,
+    pub opacity: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DockWindow {
     pub rect: Rectangle,
@@ -35,6 +55,7 @@ pub struct DockWindow {
     pub id: u64,
     pub title: Option<String>,
     pub is_focused: bool,
+    pub is_dragged: bool,
     pub hover_opacity: f64,
     pub icon_key: IconKey,
     pub fallback_char: String,
@@ -59,8 +80,10 @@ pub struct DockWorkspace {
     pub status_rect: Rectangle,
     pub rail_rect: Rectangle,
     pub is_focused: bool,
+    pub opacity: f64,
     pub separator_rect: Rectangle,
     pub windows: Vec<DockWindow>,
+    pub placeholder: Option<DockPlaceholder>,
 }
 
 impl DockWorkspace {
@@ -83,6 +106,7 @@ pub struct FocusOutline {
 pub struct DockLayout {
     pub rect: Rectangle,
     pub workspaces: Vec<DockWorkspace>,
+    pub departing_workspaces: Vec<DockWorkspace>,
     pub is_vertical: bool,
     pub selection: Option<FocusOutline>,
     pub hovered_window: Option<u64>,
@@ -156,6 +180,7 @@ impl DockLayout {
         DockLayout {
             rect: Rectangle::new(0.0, 0.0, 0.0, 0.0),
             workspaces: Vec::new(),
+            departing_workspaces: Vec::new(),
             is_vertical: false,
             selection: None,
             hovered_window: None,
@@ -170,12 +195,25 @@ impl DockLayout {
         fonts: &mut FontSystem,
         vertical: bool,
     ) -> Self {
+        Self::calculate_with_drag(data, config, icons, fonts, vertical, None)
+    }
+
+    #[cfg(test)]
+    pub fn calculate_with_drag(
+        data: &DockData,
+        config: &DockConfig,
+        icons: &HashMap<IconKey, ImageSurface>,
+        fonts: &mut FontSystem,
+        vertical: bool,
+        drag: Option<DragLayoutInfo>,
+    ) -> Self {
         Self::calculate_cached(
             data,
             config,
             icons,
             fonts,
             vertical,
+            drag,
             &mut WidthCache::default(),
         )
     }
@@ -186,6 +224,7 @@ impl DockLayout {
         icon_surface_cache: &HashMap<IconKey, ImageSurface>,
         font_system: &mut FontSystem,
         is_vertical: bool,
+        drag: Option<DragLayoutInfo>,
         widths: &mut WidthCache,
     ) -> Self {
         let dock_border = config.border_width;
@@ -268,13 +307,64 @@ impl DockLayout {
             status_font,
             config.workspaces.font_family.as_family(),
         );
-        let groups: Vec<_> = dock_data
-            .windows
-            .chunk_by(|a, b| a.workspace_id == b.workspace_id)
-            .map(|windows| {
-                let workspace = windows[0]
-                    .workspace_id
-                    .and_then(|id| dock_data.workspaces.get(&id));
+        let empty_slot_width = (win_border * 2.0
+            + win_m.left
+            + win_m.right
+            + if icons_enabled {
+                icon_size
+            } else {
+                row_height.max(48.0)
+            })
+        .ceil();
+        let raw_groups: Vec<(Option<u64>, Vec<&backend::dock::DockWindowData>)> =
+            if let Some(drag_info) = drag {
+                if !dock_data.workspaces.is_empty() {
+                    let mut by_ws: HashMap<Option<u64>, Vec<&backend::dock::DockWindowData>> =
+                        HashMap::new();
+                    for window in &dock_data.windows {
+                        if window.id == drag_info.dragged_window_id {
+                            continue;
+                        }
+                        by_ws.entry(window.workspace_id).or_default().push(window);
+                    }
+                    let mut sorted_ws: Vec<_> = dock_data.workspaces.values().collect();
+                    sorted_ws.sort_by_key(|ws| (ws.idx, ws.id));
+                    let mut result = Vec::with_capacity(sorted_ws.len());
+                    for ws in sorted_ws {
+                        let wins = by_ws.remove(&Some(ws.id)).unwrap_or_default();
+                        result.push((Some(ws.id), wins));
+                    }
+                    for window in &dock_data.windows {
+                        if let Some(wins) = by_ws.remove(&window.workspace_id) {
+                            result.push((window.workspace_id, wins));
+                        }
+                    }
+                    result
+                } else {
+                    dock_data
+                        .windows
+                        .chunk_by(|a, b| a.workspace_id == b.workspace_id)
+                        .map(|windows| {
+                            let ws_id = windows[0].workspace_id;
+                            let kept = windows
+                                .iter()
+                                .filter(|w| w.id != drag_info.dragged_window_id)
+                                .collect();
+                            (ws_id, kept)
+                        })
+                        .collect()
+                }
+            } else {
+                dock_data
+                    .windows
+                    .chunk_by(|a, b| a.workspace_id == b.workspace_id)
+                    .map(|windows| (windows[0].workspace_id, windows.iter().collect()))
+                    .collect()
+            };
+        let groups: Vec<_> = raw_groups
+            .into_iter()
+            .map(|(ws_id, windows)| {
+                let workspace = ws_id.and_then(|id| dock_data.workspaces.get(&id));
                 let label = workspace
                     .map(workspace_label)
                     .filter(|_| config.workspaces.show_titles);
@@ -299,25 +389,31 @@ impl DockLayout {
                     } else {
                         0.0
                     };
-                (windows, label, focused, header_width)
+                (ws_id, windows, label, focused, header_width)
             })
             .collect();
         widths.0.retain(|_, (_, _, used)| std::mem::take(used));
-        let header_height = if groups.iter().any(|(_, label, _, _)| label.is_some()) {
+        let header_height = if groups.iter().any(|(_, _, label, _, _)| label.is_some()) {
             header_font as f64 + 18.0 + config.workspaces.rail_width.max(0.0)
         } else {
             0.0
         };
+        let dragged_window_width = drag
+            .and_then(|d| dock_data.windows.iter().find(|w| w.id == d.dragged_window_id))
+            .map(window_width)
+            .unwrap_or(0.0);
+        let active_placeholder_width = dragged_window_width.max(empty_slot_width);
         let inner_cross = if is_vertical {
             groups
                 .iter()
-                .map(|(windows, _, _, header_width)| {
+                .map(|(_, windows, _, _, header_width)| {
                     windows
                         .iter()
+                        .copied()
                         .map(window_width)
-                        .fold(*header_width, f64::max)
+                        .fold(header_width.max(empty_slot_width), f64::max)
                 })
-                .fold(row_height, f64::max)
+                .fold(row_height.max(dragged_window_width), f64::max)
         } else {
             header_height + row_height
         };
@@ -330,13 +426,30 @@ impl DockLayout {
             };
         let mut main = dock_border + if is_vertical { dm.top } else { dm.left };
         let mut workspaces = Vec::new();
-        for (index, (windows, label, focused, header_width)) in groups.into_iter().enumerate() {
+        for (index, (ws_id, windows, label, focused, header_width)) in groups.into_iter().enumerate()
+        {
+            let active_insert_index = drag
+                .and_then(|d| d.target)
+                .filter(|t| Some(t.workspace_id) == ws_id)
+                .map(|t| t.index.min(windows.len()));
+            let is_empty_drop_slot =
+                drag.is_some() && windows.is_empty() && active_insert_index.is_none();
+            let has_placeholder = active_insert_index.is_some() || is_empty_drop_slot;
+            let slot_count = windows.len() + usize::from(has_placeholder);
             let window_extent = if is_vertical {
-                row_height * windows.len() as f64
+                row_height * slot_count as f64
             } else {
-                windows.iter().map(window_width).sum()
+                windows.iter().copied().map(window_width).sum::<f64>()
+                    + if active_insert_index.is_some() {
+                        active_placeholder_width
+                    } else if is_empty_drop_slot {
+                        empty_slot_width
+                    } else {
+                        0.0
+                    }
             };
-            let window_extent = window_extent + config.windows.gap * (windows.len() - 1) as f64;
+            let window_extent =
+                window_extent + config.windows.gap * slot_count.saturating_sub(1) as f64;
             let inner_width = if is_vertical {
                 inner_cross
             } else {
@@ -396,8 +509,30 @@ impl DockLayout {
                 Rectangle::new(0.0, 0.0, 0.0, 0.0)
             };
             let mut cursor = 0.0;
+            let mut slot_index = 0usize;
             let mut laid_out_windows = Vec::new();
-            for (win_index, window) in windows.iter().enumerate() {
+            let mut placeholder = None;
+            let place_active_placeholder = |cursor: &mut f64, slot_index: &mut usize| {
+                let px = inner_x + if is_vertical { 0.0 } else { *cursor };
+                let py = inner_y + header_height + if is_vertical { *cursor } else { 0.0 };
+                let pw = if is_vertical || windows.is_empty() {
+                    inner_width
+                } else {
+                    active_placeholder_width
+                };
+                *cursor += if is_vertical { row_height } else { pw };
+                *cursor += config.windows.gap;
+                *slot_index += 1;
+                DockPlaceholder {
+                    rect: Rectangle::new(px, py, pw, row_height),
+                    active: true,
+                    opacity: 1.0,
+                }
+            };
+            for (win_index, window) in windows.iter().copied().enumerate() {
+                if active_insert_index == Some(win_index) {
+                    placeholder = Some(place_active_placeholder(&mut cursor, &mut slot_index));
+                }
                 let x = inner_x + if is_vertical { 0.0 } else { cursor };
                 let y = inner_y + header_height + if is_vertical { cursor } else { 0.0 };
                 let width = if is_vertical {
@@ -405,12 +540,12 @@ impl DockLayout {
                 } else {
                     window_width(window)
                 };
-                let leading = if win_index > 0 {
+                let leading = if slot_index > 0 {
                     config.windows.gap.max(0.0) / 2.0
                 } else {
                     0.0
                 };
-                let trailing = if win_index + 1 < windows.len() {
+                let trailing = if slot_index + 1 < slot_count {
                     config.windows.gap.max(0.0) / 2.0
                 } else {
                     0.0
@@ -444,7 +579,7 @@ impl DockLayout {
                 let separator = config.windows.separator_width;
                 let separator_margin = config.windows.separator_margin;
                 let separator_rect =
-                    if win_index > 0 && separator > 0.0 && separator < config.windows.gap {
+                    if slot_index > 0 && separator > 0.0 && separator < config.windows.gap {
                         if is_vertical {
                             Rectangle::new(
                                 x + separator_margin,
@@ -472,6 +607,7 @@ impl DockLayout {
                     id: window.id,
                     title: window.title.clone(),
                     is_focused: window.is_focused,
+                    is_dragged: false,
                     hover_opacity: 0.0,
                     icon_key: key,
                     fallback_char: config
@@ -484,6 +620,17 @@ impl DockLayout {
                 });
                 cursor += if is_vertical { row_height } else { width };
                 cursor += config.windows.gap;
+                slot_index += 1;
+            }
+            if active_insert_index == Some(windows.len()) {
+                placeholder = Some(place_active_placeholder(&mut cursor, &mut slot_index));
+            } else if is_empty_drop_slot {
+                let rect = Rectangle::new(inner_x, inner_y + header_height, inner_width, row_height);
+                placeholder = Some(DockPlaceholder {
+                    rect,
+                    active: false,
+                    opacity: 1.0,
+                });
             }
             let separator = config.workspaces.separator_width;
             let separator_margin = config.workspaces.separator_margin;
@@ -508,7 +655,7 @@ impl DockLayout {
                     Rectangle::new(0.0, 0.0, 0.0, 0.0)
                 };
             workspaces.push(DockWorkspace {
-                id: windows[0].workspace_id,
+                id: ws_id,
                 rect,
                 tag_rect,
                 tag_text_rect: tag_rect,
@@ -516,8 +663,10 @@ impl DockLayout {
                 status_rect,
                 rail_rect,
                 is_focused: focused,
+                opacity: 1.0,
                 separator_rect,
                 windows: laid_out_windows,
+                placeholder,
             });
             main += if is_vertical {
                 group_height
@@ -565,7 +714,7 @@ impl DockLayout {
                     FocusOutline {
                         rect: window.rect,
                         marker,
-                        opacity: 1.0,
+                        opacity: if window.is_dragged { 0.3 } else { 1.0 },
                     }
                 })
         });
@@ -585,6 +734,7 @@ impl DockLayout {
                 },
             ),
             workspaces,
+            departing_workspaces: Vec::new(),
             is_vertical,
             selection,
             hovered_window: None,
@@ -592,15 +742,17 @@ impl DockLayout {
     }
 
     pub fn update_titles(&mut self, data: &DockData) {
-        for (win, next) in self
+        let titles: HashMap<u64, &Option<String>> =
+            data.windows.iter().map(|w| (w.id, &w.title)).collect();
+        for win in self
             .workspaces
             .iter_mut()
             .flat_map(|ws| &mut ws.windows)
-            .zip(&data.windows)
         {
-            debug_assert_eq!(win.id, next.id);
-            if win.title != next.title {
-                win.title.clone_from(&next.title);
+            if let Some(&next_title) = titles.get(&win.id) {
+                if &win.title != next_title {
+                    win.title.clone_from(next_title);
+                }
             }
         }
     }
@@ -609,6 +761,8 @@ impl DockLayout {
         self.rect == other.rect
             && self.selection == other.selection
             && self.is_vertical == other.is_vertical
+            && self.departing_workspaces.is_empty()
+            && other.departing_workspaces.is_empty()
             && self.workspaces.len() == other.workspaces.len()
             && self.workspaces.iter().zip(&other.workspaces).all(|(a, b)| {
                 a.id == b.id
@@ -618,9 +772,11 @@ impl DockLayout {
                     && a.status_rect == b.status_rect
                     && a.rail_rect == b.rail_rect
                     && a.separator_rect == b.separator_rect
+                    && a.placeholder == b.placeholder
                     && a.windows.len() == b.windows.len()
                     && a.windows.iter().zip(&b.windows).all(|(a, b)| {
                         a.id == b.id
+                            && a.is_dragged == b.is_dragged
                             && a.rect == b.rect
                             && a.icon_rect == b.icon_rect
                             && a.title_rect == b.title_rect
@@ -654,10 +810,155 @@ impl DockLayout {
     }
 
     pub fn find_clicked_item(&self, x: f64, y: f64) -> Option<&DockWindow> {
+        self.find_clicked_item_with_workspace(x, y)
+            .map(|(_, _, win)| win)
+    }
+
+    pub fn find_clicked_item_with_workspace(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> Option<(Option<u64>, usize, &DockWindow)> {
         self.workspaces
             .iter()
             .find(|ws| ws.contains(x, y))
-            .and_then(|ws| ws.windows.iter().find(|win| win.contains(x, y)))
+            .and_then(|ws| {
+                ws.windows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, win)| win.contains(x, y))
+                    .map(|(index, win)| (ws.id, index, win))
+            })
+    }
+
+    pub fn find_drop_target(&self, x: f64, y: f64) -> Option<DragTarget> {
+        let workspace_id = self.find_drop_workspace(x, y)?;
+        let ws = self
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == Some(workspace_id))?;
+        let pointer_main = if self.is_vertical { y } else { x };
+        let index = ws
+            .windows
+            .iter()
+            .filter(|win| {
+                let mid = if self.is_vertical {
+                    win.rect.y() + win.rect.height() / 2.0
+                } else {
+                    win.rect.x() + win.rect.width() / 2.0
+                };
+                mid < pointer_main
+            })
+            .count();
+        Some(DragTarget {
+            workspace_id,
+            index,
+        })
+    }
+
+    pub fn find_drop_workspace(&self, x: f64, y: f64) -> Option<u64> {
+        if let Some(ws) = self.workspaces.iter().find(|ws| ws.contains(x, y)) {
+            return ws.id;
+        }
+        let inside_dock = x >= self.rect.x()
+            && x <= self.rect.x() + self.rect.width()
+            && y >= self.rect.y()
+            && y <= self.rect.y() + self.rect.height();
+        if !inside_dock {
+            return None;
+        }
+        let pointer_main = if self.is_vertical { y } else { x };
+        self.workspaces
+            .iter()
+            .filter_map(|ws| {
+                let id = ws.id?;
+                let (start, end) = if self.is_vertical {
+                    (ws.rect.y(), ws.rect.y() + ws.rect.height())
+                } else {
+                    (ws.rect.x(), ws.rect.x() + ws.rect.width())
+                };
+                let dist = if pointer_main < start {
+                    start - pointer_main
+                } else if pointer_main > end {
+                    pointer_main - end
+                } else {
+                    0.0
+                };
+                Some((id, dist))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+    }
+
+    pub fn workspace_main_center(&self, workspace_id: u64) -> Option<f64> {
+        self.workspaces
+            .iter()
+            .find(|ws| ws.id == Some(workspace_id))
+            .map(|ws| {
+                if self.is_vertical {
+                    ws.rect.y() + ws.rect.height() / 2.0
+                } else {
+                    ws.rect.x() + ws.rect.width() / 2.0
+                }
+            })
+    }
+}
+
+fn collapse_rect_to_anchor(child: Rectangle, anchor: Rectangle, is_vertical: bool) -> Rectangle {
+    if is_vertical {
+        Rectangle::new(child.x(), anchor.y(), child.width(), 0.0)
+    } else {
+        Rectangle::new(anchor.x(), child.y(), 0.0, child.height())
+    }
+}
+
+fn collapse_workspace_edge(rect: Rectangle, is_vertical: bool, at_end: bool) -> Rectangle {
+    if is_vertical {
+        let y = if at_end {
+            rect.y() + rect.height()
+        } else {
+            rect.y()
+        };
+        Rectangle::new(rect.x(), y, rect.width(), 0.0)
+    } else {
+        let x = if at_end {
+            rect.x() + rect.width()
+        } else {
+            rect.x()
+        };
+        Rectangle::new(x, rect.y(), 0.0, rect.height())
+    }
+}
+
+fn interpolate_placeholder(
+    previous: Option<DockPlaceholder>,
+    target: Option<DockPlaceholder>,
+    is_vertical: bool,
+    progress: f64,
+) -> Option<DockPlaceholder> {
+    match (previous, target) {
+        (Some(old), Some(new)) => Some(DockPlaceholder {
+            rect: interpolate_rect(old.rect, new.rect, progress),
+            active: new.active,
+            opacity: interpolate_value(old.opacity, new.opacity, progress),
+        }),
+        (None, Some(new)) => {
+            let start = collapse_workspace_edge(new.rect, is_vertical, false);
+            Some(DockPlaceholder {
+                rect: interpolate_rect(start, new.rect, progress),
+                active: new.active,
+                opacity: new.opacity * progress,
+            })
+        }
+        (Some(old), None) => {
+            let end = collapse_workspace_edge(old.rect, is_vertical, false);
+            Some(DockPlaceholder {
+                rect: interpolate_rect(old.rect, end, progress),
+                active: old.active,
+                opacity: old.opacity * (1.0 - progress),
+            })
+        }
+        (None, None) => None,
     }
 }
 
@@ -666,29 +967,89 @@ pub(super) struct Transition {
     source_rect: Rectangle,
     source_selection: Option<FocusOutline>,
     workspaces: HashMap<Option<u64>, DockWorkspace>,
+    appearing_anchors: HashMap<Option<u64>, Rectangle>,
+    departing_workspaces: Vec<(DockWorkspace, Rectangle)>,
     windows: HashMap<u64, DockWindow>,
     pub target: DockLayout,
 }
 
 impl Transition {
     pub fn new(from: DockLayout, target: DockLayout) -> Self {
+        let is_vertical = target.is_vertical;
         let mut windows = HashMap::new();
-        let workspaces = from
+        let target_rects: HashMap<Option<u64>, Rectangle> = target
             .workspaces
-            .into_iter()
-            .map(|mut ws| {
-                windows.extend(
-                    std::mem::take(&mut ws.windows)
-                        .into_iter()
-                        .map(|win| (win.id, win)),
-                );
-                (ws.id, ws)
-            })
+            .iter()
+            .map(|ws| (ws.id, ws.rect))
             .collect();
+
+        // Preserve order of `from.workspaces` so departing workspaces can find their neighbor anchor.
+        let from_order: Vec<(Option<u64>, Rectangle)> = from
+            .workspaces
+            .iter()
+            .map(|ws| (ws.id, ws.rect))
+            .collect();
+
+        let mut workspaces: HashMap<Option<u64>, DockWorkspace> = HashMap::new();
+        let mut departing_workspaces = Vec::new();
+        for (idx, mut ws) in from.workspaces.into_iter().enumerate() {
+            windows.extend(
+                std::mem::take(&mut ws.windows)
+                    .into_iter()
+                    .map(|win| (win.id, win)),
+            );
+            if target_rects.contains_key(&ws.id) {
+                workspaces.insert(ws.id, ws);
+            } else {
+                // Find the closest surviving neighbor to collapse toward.
+                let anchor = from_order[..idx]
+                    .iter()
+                    .rev()
+                    .find_map(|(id, _)| target_rects.get(id).copied())
+                    .map(|r| collapse_workspace_edge(r, is_vertical, true))
+                    .or_else(|| {
+                        from_order[idx + 1..]
+                            .iter()
+                            .find_map(|(id, _)| target_rects.get(id).copied())
+                            .map(|r| collapse_workspace_edge(r, is_vertical, false))
+                    })
+                    .unwrap_or_else(|| collapse_workspace_edge(ws.rect, is_vertical, false));
+                departing_workspaces.push((ws, anchor));
+            }
+        }
+        // If a previously departing workspace is re-appearing mid-flight, resume from it seamlessly.
+        for ws in from.departing_workspaces {
+            if target_rects.contains_key(&ws.id) {
+                workspaces.entry(ws.id).or_insert(ws);
+            }
+        }
+
+        let mut appearing_anchors = HashMap::new();
+        for (idx, ws) in target.workspaces.iter().enumerate() {
+            if workspaces.contains_key(&ws.id) {
+                continue;
+            }
+            let anchor = target.workspaces[..idx]
+                .iter()
+                .rev()
+                .find_map(|prev| workspaces.get(&prev.id))
+                .map(|prev| collapse_workspace_edge(prev.rect, is_vertical, true))
+                .or_else(|| {
+                    target.workspaces[idx + 1..]
+                        .iter()
+                        .find_map(|next| workspaces.get(&next.id))
+                        .map(|next| collapse_workspace_edge(next.rect, is_vertical, false))
+                })
+                .unwrap_or_else(|| collapse_workspace_edge(ws.rect, is_vertical, false));
+            appearing_anchors.insert(ws.id, anchor);
+        }
+
         Self {
             source_rect: from.rect,
             source_selection: from.selection,
             workspaces,
+            appearing_anchors,
+            departing_workspaces,
             windows,
             target,
         }
@@ -697,6 +1058,7 @@ impl Transition {
     // The frame starts as a copy of the target. Only geometry changes during animation.
     pub fn sample(&self, layout: &mut DockLayout, progress: f64) {
         let progress = progress.clamp(0.0, 1.0);
+        let is_vertical = self.target.is_vertical;
         layout.rect = interpolate_rect(self.source_rect, self.target.rect, progress);
         for (workspace, target) in layout.workspaces.iter_mut().zip(&self.target.workspaces) {
             if let Some(previous) = self.workspaces.get(&workspace.id) {
@@ -707,6 +1069,13 @@ impl Transition {
                     interpolate_rect(previous.tag_text_rect, target.tag_text_rect, progress);
                 workspace.rail_rect =
                     interpolate_rect(previous.rail_rect, target.rail_rect, progress);
+                workspace.opacity = interpolate_value(previous.opacity, target.opacity, progress);
+                workspace.placeholder = interpolate_placeholder(
+                    previous.placeholder,
+                    target.placeholder,
+                    is_vertical,
+                    progress,
+                );
                 if workspace.status_rect.width() > 0.0
                     && workspace.rail_rect.width()
                         < workspace.tag_text_rect.width() + workspace.status_rect.width() + 16.0
@@ -725,6 +1094,51 @@ impl Transition {
                 }
                 workspace.separator_rect =
                     interpolate_rect(previous.separator_rect, target.separator_rect, progress);
+            } else if let Some(&anchor) = self.appearing_anchors.get(&workspace.id) {
+                workspace.rect = interpolate_rect(anchor, target.rect, progress);
+                workspace.tag_rect = interpolate_rect(
+                    collapse_rect_to_anchor(target.tag_rect, anchor, is_vertical),
+                    target.tag_rect,
+                    progress,
+                );
+                workspace.tag_text_rect = interpolate_rect(
+                    collapse_rect_to_anchor(target.tag_text_rect, anchor, is_vertical),
+                    target.tag_text_rect,
+                    progress,
+                );
+                workspace.rail_rect = interpolate_rect(
+                    collapse_rect_to_anchor(target.rail_rect, anchor, is_vertical),
+                    target.rail_rect,
+                    progress,
+                );
+                workspace.status_rect = if target.status_rect.width() > 0.0 {
+                    interpolate_rect(
+                        collapse_rect_to_anchor(target.status_rect, anchor, is_vertical),
+                        target.status_rect,
+                        progress,
+                    )
+                } else {
+                    Rectangle::new(0.0, 0.0, 0.0, 0.0)
+                };
+                workspace.separator_rect = if target.separator_rect.width() > 0.0 {
+                    interpolate_rect(
+                        collapse_rect_to_anchor(target.separator_rect, anchor, is_vertical),
+                        target.separator_rect,
+                        progress,
+                    )
+                } else {
+                    Rectangle::new(0.0, 0.0, 0.0, 0.0)
+                };
+                workspace.opacity = target.opacity * progress;
+                workspace.placeholder = target.placeholder.map(|ph| DockPlaceholder {
+                    rect: interpolate_rect(
+                        collapse_rect_to_anchor(ph.rect, anchor, is_vertical),
+                        ph.rect,
+                        progress,
+                    ),
+                    active: ph.active,
+                    opacity: ph.opacity * progress,
+                });
             }
             for (window, target) in workspace.windows.iter_mut().zip(&target.windows) {
                 if let Some(previous) = self.windows.get(&window.id) {
@@ -751,6 +1165,47 @@ impl Transition {
                         interpolate_rect(previous.separator_rect, target.separator_rect, progress);
                 }
             }
+        }
+        layout.departing_workspaces.clear();
+        for (source, dest) in &self.departing_workspaces {
+            let mut ws = source.clone();
+            ws.rect = interpolate_rect(source.rect, *dest, progress);
+            ws.tag_rect = interpolate_rect(
+                source.tag_rect,
+                collapse_rect_to_anchor(source.tag_rect, *dest, is_vertical),
+                progress,
+            );
+            ws.tag_text_rect = interpolate_rect(
+                source.tag_text_rect,
+                collapse_rect_to_anchor(source.tag_text_rect, *dest, is_vertical),
+                progress,
+            );
+            ws.rail_rect = interpolate_rect(
+                source.rail_rect,
+                collapse_rect_to_anchor(source.rail_rect, *dest, is_vertical),
+                progress,
+            );
+            ws.status_rect = Rectangle::new(0.0, 0.0, 0.0, 0.0);
+            ws.separator_rect = if source.separator_rect.width() > 0.0 {
+                interpolate_rect(
+                    source.separator_rect,
+                    collapse_rect_to_anchor(source.separator_rect, *dest, is_vertical),
+                    progress,
+                )
+            } else {
+                Rectangle::new(0.0, 0.0, 0.0, 0.0)
+            };
+            ws.opacity = source.opacity * (1.0 - progress);
+            ws.placeholder = source.placeholder.map(|ph| DockPlaceholder {
+                rect: interpolate_rect(
+                    ph.rect,
+                    collapse_rect_to_anchor(ph.rect, *dest, is_vertical),
+                    progress,
+                ),
+                active: ph.active,
+                opacity: ph.opacity * (1.0 - progress),
+            });
+            layout.departing_workspaces.push(ws);
         }
         layout.selection = match (self.source_selection, self.target.selection) {
             (Some(old), Some(new)) => Some(FocusOutline {
@@ -923,6 +1378,7 @@ mod tests {
             crate::widgets::dock::draw::paint(
                 &surface,
                 &layout,
+                None,
                 &config,
                 &HashMap::new(),
                 &mut fonts,
@@ -1250,5 +1706,196 @@ mod tests {
                 data.windows[2].is_focused = false;
             }
         }
+    }
+
+    #[test]
+    fn drag_reveals_empty_workspaces_with_placeholders_and_animates_transitions() {
+        let mut config = DockConfig::default();
+        config.workspaces.show_titles = true;
+        let data = DockData {
+            workspaces: [
+                (10, 1, Some("code")),
+                (20, 2, None),
+                (30, 3, Some("web")),
+                (40, 4, None),
+            ]
+            .into_iter()
+            .map(|(id, idx, name)| {
+                (
+                    id,
+                    DockWorkspaceData {
+                        id,
+                        idx,
+                        name: name.map(Into::into),
+                        output: Some("A".into()),
+                        is_active: id == 10,
+                        is_focused: id == 10,
+                    },
+                )
+            })
+            .collect(),
+            windows: vec![
+                DockWindowData {
+                    id: 1,
+                    workspace_id: Some(10),
+                    app_id: None,
+                    title: Some("Editor".into()),
+                    is_focused: true,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+                DockWindowData {
+                    id: 2,
+                    workspace_id: Some(30),
+                    app_id: None,
+                    title: Some("Browser".into()),
+                    is_focused: false,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+            ],
+        };
+        let mut fonts = FontSystem::new();
+        for vertical in [false, true] {
+            // Normal mode hides empty workspaces (20 and 40).
+            let idle = DockLayout::calculate(&data, &config, &HashMap::new(), &mut fonts, vertical);
+            assert_eq!(
+                idle.workspaces.iter().map(|ws| ws.id).collect::<Vec<_>>(),
+                vec![Some(10), Some(30)]
+            );
+
+            // Drag mode reveals all 4 workspaces in idx order, with active placeholder on target 20.
+            let dragging_empty = DockLayout::calculate_with_drag(
+                &data,
+                &config,
+                &HashMap::new(),
+                &mut fonts,
+                vertical,
+                Some(DragLayoutInfo {
+                    dragged_window_id: 1,
+                    target: Some(DragTarget {
+                        workspace_id: 20,
+                        index: 0,
+                    }),
+                }),
+            );
+            assert_eq!(
+                dragging_empty
+                    .workspaces
+                    .iter()
+                    .map(|ws| ws.id)
+                    .collect::<Vec<_>>(),
+                vec![Some(10), Some(20), Some(30), Some(40)]
+            );
+            // Dragged window 1 is lifted out of workspace 10; empty target 20 is active, 40 is inactive.
+            assert!(dragging_empty.workspaces[0].windows.is_empty());
+            let ws20 = &dragging_empty.workspaces[1];
+            let ws40 = &dragging_empty.workspaces[3];
+            assert!(ws20.placeholder.unwrap().active);
+            assert!(!ws40.placeholder.unwrap().active);
+
+            // Transition from idle -> drag animates appearing workspaces (opacity 0 -> 1, growing rect).
+            let appear_mid = DockLayout::interpolate(&idle, &dragging_empty, 0.5);
+            assert!((appear_mid.workspaces[1].opacity - 0.5).abs() < 1e-6);
+            assert!(
+                if vertical {
+                    appear_mid.workspaces[1].rect.height() < ws20.rect.height()
+                } else {
+                    appear_mid.workspaces[1].rect.width() < ws20.rect.width()
+                }
+            );
+
+            // Hovering non-empty workspace 30 at index 0 inserts an active placeholder before its window.
+            let dragging_non_empty = DockLayout::calculate_with_drag(
+                &data,
+                &config,
+                &HashMap::new(),
+                &mut fonts,
+                vertical,
+                Some(DragLayoutInfo {
+                    dragged_window_id: 1,
+                    target: Some(DragTarget {
+                        workspace_id: 30,
+                        index: 0,
+                    }),
+                }),
+            );
+            let ws30 = &dragging_non_empty.workspaces[2];
+            let ph30 = ws30.placeholder.unwrap();
+            assert!(ph30.active);
+            assert!(if vertical {
+                ph30.rect.y() < ws30.windows[0].rect.y()
+            } else {
+                ph30.rect.x() < ws30.windows[0].rect.x()
+            });
+            assert!(!dragging_non_empty.workspaces[1].placeholder.unwrap().active);
+
+            // Transition from drag -> idle keeps departing empty workspaces fading out until completion.
+            let depart_mid = DockLayout::interpolate(&dragging_non_empty, &idle, 0.5);
+            assert_eq!(depart_mid.departing_workspaces.len(), 2);
+            assert!(depart_mid
+                .departing_workspaces
+                .iter()
+                .all(|ws| (ws.opacity - 0.5).abs() < 1e-6));
+            let depart_end = DockLayout::interpolate(&dragging_non_empty, &idle, 1.0);
+            assert!(depart_end.departing_workspaces.is_empty());
+        }
+    }
+
+    #[test]
+    fn dragging_focused_window_preserves_vertical_dock_width() {
+        let mut config = DockConfig::default();
+        config.windows.show_titles = ShowTitles::Focused;
+        config.windows.title_width = 240.0;
+        let data = DockData {
+            workspaces: std::collections::BTreeMap::from([(
+                10,
+                DockWorkspaceData {
+                    id: 10,
+                    idx: 1,
+                    name: Some("chat".into()),
+                    output: None,
+                    is_focused: true,
+                    is_active: true,
+                },
+            )]),
+            windows: vec![
+                DockWindowData {
+                    id: 1,
+                    workspace_id: Some(10),
+                    app_id: None,
+                    title: Some("A very long focused window title for dock width".into()),
+                    is_focused: true,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+                DockWindowData {
+                    id: 2,
+                    workspace_id: Some(10),
+                    app_id: None,
+                    title: Some("Other".into()),
+                    is_focused: false,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+            ],
+        };
+        let mut fonts = FontSystem::new();
+        let idle = DockLayout::calculate(&data, &config, &HashMap::new(), &mut fonts, true);
+        let dragging = DockLayout::calculate_with_drag(
+            &data,
+            &config,
+            &HashMap::new(),
+            &mut fonts,
+            true,
+            Some(DragLayoutInfo {
+                dragged_window_id: 1,
+                target: Some(DragTarget {
+                    workspace_id: 10,
+                    index: 0,
+                }),
+            }),
+        );
+        assert_eq!(dragging.rect.width(), idle.rect.width());
     }
 }
