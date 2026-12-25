@@ -2,7 +2,7 @@ pub mod change;
 mod pa;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         atomic::{AtomicI32, Ordering},
         OnceLock,
@@ -14,20 +14,6 @@ use tokio::sync::mpsc;
 
 pub use pa::PulseAudioDevice;
 pub use pa::VInfo;
-
-#[derive(Default)]
-struct VInfoMap(HashMap<String, VInfo>);
-impl VInfoMap {
-    fn get_by_name(&self, n: &str) -> Option<VInfo> {
-        self.0.get(n).copied()
-    }
-    fn set_by_name(&mut self, n: String, v: VInfo) {
-        self.0.insert(n, v);
-    }
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-}
 
 type CallbackID = i32;
 
@@ -55,45 +41,32 @@ pub(super) enum PaCommand {
     },
 }
 
-pub(super) struct PA {
-    cbs: HashMap<CallbackID, (PulseAudioDevice, Sender<VInfo>)>,
-    device_map: HashMap<PulseAudioDevice, HashSet<CallbackID>>,
-
-    sink_vinfo_map: VInfoMap,
-    source_vinfo_map: VInfoMap,
-    default_sink: Option<String>,
-    default_source: Option<String>,
+/// Per-connection PulseAudio device state, reset as a whole on disconnect.
+#[derive(Default)]
+pub(super) struct DeviceState {
+    pub(super) sinks: HashMap<String, VInfo>,
+    pub(super) sources: HashMap<String, VInfo>,
+    pub(super) default_sink: Option<String>,
+    pub(super) default_source: Option<String>,
 }
 
-impl PA {
-    pub(super) fn new() -> Self {
-        PA {
-            cbs: HashMap::new(),
-            device_map: HashMap::new(),
-
-            sink_vinfo_map: VInfoMap::default(),
-            source_vinfo_map: VInfoMap::default(),
-            default_sink: None,
-            default_source: None,
+impl DeviceState {
+    fn cached_vinfo(&self, device: &PulseAudioDevice) -> Option<VInfo> {
+        match device {
+            PulseAudioDevice::DefaultSink => self
+                .default_sink
+                .as_deref()
+                .and_then(|name| self.sinks.get(name).copied()),
+            PulseAudioDevice::DefaultSource => self
+                .default_source
+                .as_deref()
+                .and_then(|name| self.sources.get(name).copied()),
+            PulseAudioDevice::NamedSink(name) => self.sinks.get(name).copied(),
+            PulseAudioDevice::NamedSource(name) => self.sources.get(name).copied(),
         }
     }
 
-    pub(super) fn clear_runtime_state(&mut self) {
-        self.sink_vinfo_map.clear();
-        self.source_vinfo_map.clear();
-        self.default_sink = None;
-        self.default_source = None;
-    }
-
-    pub(super) fn set_default_sink(&mut self, name: Option<String>) {
-        self.default_sink = name;
-    }
-
-    pub(super) fn set_default_source(&mut self, name: Option<String>) {
-        self.default_source = name;
-    }
-
-    pub(super) fn resolve_device(&self, device: PulseAudioDevice) -> Option<ResolvedDevice> {
+    fn resolve_device(&self, device: PulseAudioDevice) -> Option<ResolvedDevice> {
         match device {
             PulseAudioDevice::DefaultSink => self.default_sink.clone().map(ResolvedDevice::Sink),
             PulseAudioDevice::DefaultSource => {
@@ -103,38 +76,42 @@ impl PA {
             PulseAudioDevice::NamedSource(name) => Some(ResolvedDevice::Source(name)),
         }
     }
+}
+
+/// Actor-owned PulseAudio state: long-lived callback registry paired with resettable device state.
+#[derive(Default)]
+pub(super) struct PA {
+    cbs: HashMap<CallbackID, (PulseAudioDevice, Sender<VInfo>)>,
+    pub(super) devices: DeviceState,
+}
+
+impl PA {
+    pub(super) fn reset_devices(&mut self) {
+        self.devices = DeviceState::default();
+    }
+
+    pub(super) fn resolve_device(&self, device: PulseAudioDevice) -> Option<ResolvedDevice> {
+        self.devices.resolve_device(device)
+    }
 
     fn call_device(&mut self, device: &PulseAudioDevice, vinfo: VInfo) {
-        let mut stale_ids = Vec::new();
-        if let Some(ids) = self.device_map.get(device) {
-            for &id in ids {
-                if let Some((_, cb)) = self.cbs.get(&id) {
-                    if cb.send(vinfo).is_err() {
-                        stale_ids.push(id);
-                    }
-                } else {
-                    stale_ids.push(id);
-                }
-            }
-        }
-        for id in stale_ids {
-            self.remove_cb(id);
-        }
+        self.cbs
+            .retain(|_, (dev, cb)| dev != device || cb.send(vinfo).is_ok());
     }
 
     pub(super) fn call(&mut self, device: PulseAudioDevice, vinfo: VInfo) {
         match &device {
             PulseAudioDevice::NamedSink(name) => {
-                if self.default_sink.as_ref().is_some_and(|dt| dt == name) {
+                if self.devices.default_sink.as_deref() == Some(name.as_str()) {
                     self.call_device(&PulseAudioDevice::DefaultSink, vinfo);
                 }
-                self.sink_vinfo_map.set_by_name(name.clone(), vinfo);
+                self.devices.sinks.insert(name.clone(), vinfo);
             }
             PulseAudioDevice::NamedSource(name) => {
-                if self.default_source.as_ref().is_some_and(|dt| dt == name) {
+                if self.devices.default_source.as_deref() == Some(name.as_str()) {
                     self.call_device(&PulseAudioDevice::DefaultSource, vinfo);
                 }
-                self.source_vinfo_map.set_by_name(name.clone(), vinfo);
+                self.devices.sources.insert(name.clone(), vinfo);
             }
             _ => unreachable!(),
         }
@@ -142,38 +119,16 @@ impl PA {
     }
 
     pub(super) fn add_cb(&mut self, key: CallbackID, cb: Sender<VInfo>, device: PulseAudioDevice) {
-        let cached = match &device {
-            PulseAudioDevice::DefaultSink => self
-                .default_sink
-                .as_ref()
-                .and_then(|name| self.sink_vinfo_map.get_by_name(name)),
-            PulseAudioDevice::DefaultSource => self
-                .default_source
-                .as_ref()
-                .and_then(|name| self.source_vinfo_map.get_by_name(name)),
-            PulseAudioDevice::NamedSink(name) => self.sink_vinfo_map.get_by_name(name),
-            PulseAudioDevice::NamedSource(name) => self.source_vinfo_map.get_by_name(name),
-        };
-
-        if let Some(vinfo) = cached {
+        if let Some(vinfo) = self.devices.cached_vinfo(&device) {
             if cb.send(vinfo).is_err() {
                 return;
             }
         }
-
-        self.cbs.insert(key, (device.clone(), cb));
-        self.device_map.entry(device).or_default().insert(key);
+        self.cbs.insert(key, (device, cb));
     }
 
     pub(super) fn remove_cb(&mut self, key: CallbackID) {
-        if let Some((device, _)) = self.cbs.remove(&key) {
-            if let Some(ids) = self.device_map.get_mut(&device) {
-                ids.remove(&key);
-                if ids.is_empty() {
-                    self.device_map.remove(&device);
-                }
-            }
-        }
+        self.cbs.remove(&key);
     }
 }
 
@@ -192,14 +147,6 @@ pub(super) fn send_command_if_inited(cmd: PaCommand) {
     if let Some(tx) = PA_TX.get() {
         let _ = tx.send(cmd);
     }
-}
-
-pub fn try_init_pulseaudio() -> Result<(), String> {
-    let tx = pa_sender();
-    if tx.is_closed() {
-        return Err("PulseAudio backend is not running".to_string());
-    }
-    Ok(())
 }
 
 pub fn register_callback(cb: Sender<VInfo>, device: PulseAudioDevice) -> Result<i32, String> {
@@ -229,9 +176,9 @@ mod tests {
     };
 
     #[test]
-    fn remove_cb_cleans_device_map_and_subsequent_events_do_not_panic() {
-        let mut pa = PA::new();
-        pa.set_default_sink(Some("sink0".to_string()));
+    fn remove_cb_stops_delivery_and_subsequent_events_do_not_panic() {
+        let mut pa = PA::default();
+        pa.devices.default_sink = Some("sink0".to_string());
 
         let (tx1, rx1) = channel::channel();
         let (tx2, rx2) = channel::channel();
@@ -240,13 +187,7 @@ mod tests {
 
         pa.remove_cb(0);
         assert!(!pa.cbs.contains_key(&0));
-        assert_eq!(
-            pa.device_map
-                .get(&PulseAudioDevice::DefaultSink)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(pa.cbs.len(), 1);
 
         let info = VInfo {
             vol: 0.5,
@@ -258,7 +199,7 @@ mod tests {
         assert_eq!(rx2.try_recv().unwrap(), info);
 
         pa.remove_cb(1);
-        assert!(!pa.device_map.contains_key(&PulseAudioDevice::DefaultSink));
+        assert!(pa.cbs.is_empty());
 
         // Dispatching with no listeners left must not panic.
         pa.call(
@@ -272,8 +213,8 @@ mod tests {
 
     #[test]
     fn call_device_prunes_closed_channels_without_panicking() {
-        let mut pa = PA::new();
-        pa.set_default_sink(Some("sink0".to_string()));
+        let mut pa = PA::default();
+        pa.devices.default_sink = Some("sink0".to_string());
 
         let (tx_dropped, rx_dropped) = channel::channel();
         let (tx_alive, rx_alive) = channel::channel();
@@ -294,8 +235,8 @@ mod tests {
 
     #[test]
     fn add_cb_sends_cached_vinfo_and_skips_dropped_receiver() {
-        let mut pa = PA::new();
-        pa.set_default_source(Some("src0".to_string()));
+        let mut pa = PA::default();
+        pa.devices.default_source = Some("src0".to_string());
 
         let cached = VInfo {
             vol: 0.75,
@@ -315,10 +256,60 @@ mod tests {
     }
 
     #[test]
-    fn clear_runtime_state_preserves_callbacks_and_drops_stale_cache() {
-        let mut pa = PA::new();
-        pa.set_default_sink(Some("sink0".to_string()));
-        pa.set_default_source(Some("src0".to_string()));
+    fn default_and_named_subscriptions_dispatch_independently_and_clear_none_default() {
+        let mut pa = PA::default();
+        pa.devices.default_sink = Some("sink_a".to_string());
+
+        let (tx_default, rx_default) = channel::channel();
+        let (tx_named_a, rx_named_a) = channel::channel();
+        let (tx_named_b, rx_named_b) = channel::channel();
+        pa.add_cb(0, tx_default, PulseAudioDevice::DefaultSink);
+        pa.add_cb(
+            1,
+            tx_named_a,
+            PulseAudioDevice::NamedSink("sink_a".to_string()),
+        );
+        pa.add_cb(
+            2,
+            tx_named_b,
+            PulseAudioDevice::NamedSink("sink_b".to_string()),
+        );
+
+        let info_a = VInfo {
+            vol: 0.3,
+            is_muted: false,
+        };
+        pa.call(PulseAudioDevice::NamedSink("sink_a".to_string()), info_a);
+        assert_eq!(rx_default.try_recv().unwrap(), info_a);
+        assert_eq!(rx_named_a.try_recv().unwrap(), info_a);
+        assert!(rx_named_b.try_recv().is_err());
+
+        let info_b = VInfo {
+            vol: 0.7,
+            is_muted: true,
+        };
+        pa.call(PulseAudioDevice::NamedSink("sink_b".to_string()), info_b);
+        assert!(rx_default.try_recv().is_err());
+        assert!(rx_named_a.try_recv().is_err());
+        assert_eq!(rx_named_b.try_recv().unwrap(), info_b);
+
+        // When default sink becomes None, DefaultSink stops matching old default sink_a.
+        pa.devices.default_sink = None;
+        let info_a2 = VInfo {
+            vol: 0.9,
+            is_muted: true,
+        };
+        pa.call(PulseAudioDevice::NamedSink("sink_a".to_string()), info_a2);
+        assert!(rx_default.try_recv().is_err());
+        assert_eq!(rx_named_a.try_recv().unwrap(), info_a2);
+        assert!(pa.resolve_device(PulseAudioDevice::DefaultSink).is_none());
+    }
+
+    #[test]
+    fn reset_devices_preserves_callbacks_and_drops_stale_cache() {
+        let mut pa = PA::default();
+        pa.devices.default_sink = Some("sink0".to_string());
+        pa.devices.default_source = Some("src0".to_string());
 
         let (tx_existing, rx_existing) = channel::channel();
         pa.add_cb(0, tx_existing, PulseAudioDevice::DefaultSink);
@@ -330,17 +321,12 @@ mod tests {
         pa.call(PulseAudioDevice::NamedSink("sink0".to_string()), old_info);
         assert_eq!(rx_existing.try_recv().unwrap(), old_info);
 
-        pa.clear_runtime_state();
-        assert!(pa.default_sink.is_none());
-        assert!(pa.default_source.is_none());
-        assert!(pa.sink_vinfo_map.get_by_name("sink0").is_none());
-        assert!(pa.source_vinfo_map.get_by_name("src0").is_none());
+        pa.reset_devices();
+        assert!(pa.devices.default_sink.is_none());
+        assert!(pa.devices.default_source.is_none());
+        assert!(pa.devices.sinks.is_empty());
+        assert!(pa.devices.sources.is_empty());
         assert!(pa.cbs.contains_key(&0));
-        assert!(pa
-            .device_map
-            .get(&PulseAudioDevice::DefaultSink)
-            .unwrap()
-            .contains(&0));
 
         // Widget registered while disconnected must not receive stale cached data.
         let (tx_during_disconnect, rx_during_disconnect) = channel::channel();
@@ -352,7 +338,7 @@ mod tests {
             vol: 0.9,
             is_muted: true,
         };
-        pa.set_default_sink(Some("sink1".to_string()));
+        pa.devices.default_sink = Some("sink1".to_string());
         pa.call(PulseAudioDevice::NamedSink("sink1".to_string()), new_info);
 
         assert_eq!(rx_existing.try_recv().unwrap(), new_info);
@@ -360,21 +346,29 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_policy_exponential_backoff_caps_at_30s() {
+    fn reconnect_policy_exponential_backoff_caps_at_30s_and_resets_after_ready() {
         let policy = ReconnectPolicy::default();
-        let mut delay = policy.initial_delay;
-        let expected = [1, 2, 4, 8, 16, 30, 30];
-        for secs in expected {
+        let mut backoff = policy.initial_delay;
+        for secs in [1, 2, 4, 8, 16, 30, 30] {
+            let (delay, next) = policy.on_disconnect(backoff, false);
             assert_eq!(delay, Duration::from_secs(secs));
-            delay = policy.next_delay(delay);
+            backoff = next;
         }
+
+        // After reaching Ready, next disconnect resets delay back to 1s and resumes 2s on failure.
+        let (delay_after_ready, next) = policy.on_disconnect(backoff, true);
+        assert_eq!(delay_after_ready, Duration::from_secs(1));
+        backoff = next;
+
+        let (delay_next_fail, _) = policy.on_disconnect(backoff, false);
+        assert_eq!(delay_next_fail, Duration::from_secs(2));
     }
 
     #[test]
     fn wait_for_reconnect_processes_register_unregister_and_ignores_controls() {
         let rt = tokio::runtime::LocalRuntime::new().unwrap();
         rt.block_on(async {
-            let pa = Rc::new(RefCell::new(PA::new()));
+            let pa = Rc::new(RefCell::new(PA::default()));
             let (tx, mut rx) = mpsc::unbounded_channel();
 
             let (cb_tx0, _cb_rx0) = channel::channel();
@@ -434,7 +428,7 @@ mod tests {
         let (verif_tx, verif_rx) = std::sync::mpsc::channel();
 
         // Point to an isolated nonexistent socket so the real production actor cycles through
-        // connection failure, teardown, clear_runtime_state, and wait_for_reconnect.
+        // connection failure, teardown, reset_devices, and wait_for_reconnect.
         let fake_socket = format!(
             "unix:/tmp/way-edges-nonexistent-pa-{}/native",
             std::process::id()
@@ -448,7 +442,7 @@ mod tests {
         handle.spawn(async move {
             tokio::task::spawn_local(async move {
                 assert_eq!(std::thread::current().id(), backend_tid);
-                let pa = Rc::new(RefCell::new(PA::new()));
+                let pa = Rc::new(RefCell::new(PA::default()));
                 // Exercise production handle_command directly before entering reconnect loop.
                 let (pre_tx, _pre_rx) = channel::channel();
                 handle_command(
@@ -467,11 +461,8 @@ mod tests {
 
                 let state = pa.borrow();
                 let remaining_cbs = state.cbs.len();
-                let remaining_devices = state.device_map.len();
                 let strong_count = Rc::strong_count(&pa);
-                verif_tx
-                    .send((remaining_cbs, remaining_devices, strong_count))
-                    .unwrap();
+                verif_tx.send((remaining_cbs, strong_count)).unwrap();
             });
         });
 
@@ -510,9 +501,8 @@ mod tests {
         }
         drop(cmd_tx);
 
-        let (remaining_cbs, remaining_devices, strong_count) = verif_rx.recv().unwrap();
+        let (remaining_cbs, strong_count) = verif_rx.recv().unwrap();
         assert_eq!(remaining_cbs, 0);
-        assert_eq!(remaining_devices, 0);
         // Ensures no Rc<RefCell<PA>> references leaked in old Context/subscribe callbacks.
         assert_eq!(strong_count, 1);
 
@@ -641,16 +631,12 @@ mod tests {
         };
         handle.spawn(async move {
             tokio::task::spawn_local(async move {
-                let pa = Rc::new(RefCell::new(PA::new()));
+                let pa = Rc::new(RefCell::new(PA::default()));
                 run_pulseaudio_actor_with_config(cmd_rx, Rc::clone(&pa), Some(server_uri), policy)
                     .await;
                 let state = pa.borrow();
                 verif_tx
-                    .send((
-                        state.cbs.len(),
-                        state.device_map.len(),
-                        Rc::strong_count(&pa),
-                    ))
+                    .send((state.cbs.len(), Rc::strong_count(&pa)))
                     .unwrap();
             });
         });
@@ -776,9 +762,8 @@ mod tests {
 
         // Clean shutdown and verify no leaked callbacks or Rc references.
         drop(cmd_tx);
-        let (remaining_cbs, remaining_devices, strong_count) = verif_rx.recv().unwrap();
+        let (remaining_cbs, strong_count) = verif_rx.recv().unwrap();
         assert_eq!(remaining_cbs, 1);
-        assert_eq!(remaining_devices, 1);
         assert_eq!(strong_count, 1);
 
         done_tx.send(()).unwrap();
@@ -855,8 +840,8 @@ mod tests {
             let ctx = Rc::new(RefCell::new(
                 Context::new(&mainloop, "NonReadyTest").expect("create context"),
             ));
-            let pa = Rc::new(RefCell::new(PA::new()));
-            pa.borrow_mut().set_default_sink(Some("sink0".to_string()));
+            let pa = Rc::new(RefCell::new(PA::default()));
+            pa.borrow_mut().devices.default_sink = Some("sink0".to_string());
 
             // Context is Unconnected (not Ready); passing Some(&ctx) must NOT call into
             // libpulse Operation::from_raw (which would panic on null pointer).
@@ -938,7 +923,7 @@ mod tests {
         };
         handle.spawn(async move {
             tokio::task::spawn_local(async move {
-                let pa = Rc::new(RefCell::new(PA::new()));
+                let pa = Rc::new(RefCell::new(PA::default()));
                 run_pulseaudio_actor_with_config(cmd_rx, Rc::clone(&pa), Some(server_uri), policy)
                     .await;
                 verif_tx
@@ -1219,7 +1204,7 @@ mod tests {
         let relay_uri_actor = relay_uri.clone();
         handle.spawn(async move {
             tokio::task::spawn_local(async move {
-                let pa = Rc::new(RefCell::new(PA::new()));
+                let pa = Rc::new(RefCell::new(PA::default()));
                 run_pulseaudio_actor_with_config(
                     cmd_rx,
                     Rc::clone(&pa),

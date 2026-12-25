@@ -48,6 +48,18 @@ impl ReconnectPolicy {
     pub(super) fn next_delay(&self, current: Duration) -> Duration {
         current.saturating_mul(2).min(self.max_delay)
     }
+
+    pub(super) fn on_disconnect(
+        &self,
+        current_backoff: Duration,
+        was_ready: bool,
+    ) -> (Duration, Duration) {
+        if was_ready {
+            (self.initial_delay, self.next_delay(self.initial_delay))
+        } else {
+            (current_backoff, self.next_delay(current_backoff))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,8 +192,8 @@ fn server_cb(server_info: &ServerInfo, pa: &Rc<RefCell<PA>>, ctx: &Weak<RefCell<
 
     {
         let mut pa_mut = pa.borrow_mut();
-        pa_mut.set_default_sink(default_sink.clone());
-        pa_mut.set_default_source(default_source.clone());
+        pa_mut.devices.default_sink = default_sink.clone();
+        pa_mut.devices.default_source = default_source.clone();
     }
 
     if let Some(name) = default_sink {
@@ -463,15 +475,9 @@ pub(super) async fn run_pulseaudio_actor_with_config(
         {
             SessionOutcome::ChannelClosed => break,
             SessionOutcome::Disconnected { was_ready } => {
-                pa.borrow_mut().clear_runtime_state();
-                let delay = if was_ready {
-                    backoff = policy.next_delay(policy.initial_delay);
-                    policy.initial_delay
-                } else {
-                    let current = backoff;
-                    backoff = policy.next_delay(backoff);
-                    current
-                };
+                pa.borrow_mut().reset_devices();
+                let (delay, next_backoff) = policy.on_disconnect(backoff, was_ready);
+                backoff = next_backoff;
                 log::warn!("PulseAudio disconnected, retrying in {delay:?}");
                 if !wait_for_reconnect(delay, &mut rx, &pa).await {
                     break;
@@ -482,7 +488,7 @@ pub(super) async fn run_pulseaudio_actor_with_config(
 }
 
 async fn run_pulseaudio_actor(rx: mpsc::UnboundedReceiver<PaCommand>) {
-    let pa = Rc::new(RefCell::new(PA::new()));
+    let pa = Rc::new(RefCell::new(PA::default()));
     run_pulseaudio_actor_with_config(rx, pa, None, ReconnectPolicy::default()).await;
 }
 
