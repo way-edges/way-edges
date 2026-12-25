@@ -49,7 +49,6 @@ impl Progress {
 
 #[derive(Debug)]
 pub struct PulseAudioContext {
-    #[allow(dead_code)]
     backend_id: i32,
     device: PulseAudioDevice,
     debounce_ctx: Option<Arc<()>>,
@@ -63,6 +62,12 @@ pub struct PulseAudioContext {
 
     progress_state: ProgressState<Progress>,
     only_redraw_on_internal_update: bool,
+}
+
+impl Drop for PulseAudioContext {
+    fn drop(&mut self) {
+        backend::pulseaudio::unregister_callback(self.backend_id);
+    }
 }
 impl WidgetContext for PulseAudioContext {
     fn redraw(&mut self) -> ImageSurface {
