@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::runtime::get_backend_runtime_handle;
 
-use super::{PaCommand, PulseAudioDevice, ResolvedDevice, VInfo, PA};
+use super::{DeviceKind, PaCommand, VInfo, PA};
 
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
@@ -112,6 +112,10 @@ fn get_avg_volume(cv: ChannelVolumes) -> f64 {
     cv.avg().0 as f64 / Volume::NORMAL.0 as f64
 }
 
+fn resolve_label<'a>(description: Option<&'a str>, name: &'a str) -> &'a str {
+    description.filter(|s| !s.trim().is_empty()).unwrap_or(name)
+}
+
 fn calculate_volume(channel_volumes: &mut ChannelVolumes, vol_percentage: f64) {
     let cv_len = channel_volumes.len();
     let v = Volume((vol_percentage * (Volume::NORMAL.0 as f64)) as u32);
@@ -129,57 +133,49 @@ fn drain_list<'a, T: 'a>(ls: ListResult<&'a T>) -> Option<&'a T> {
     }
 }
 
-fn change_sink_vol(ctx: &Rc<RefCell<Context>>, name: &str, vol_percentage: f64) {
+fn apply_vol(ctx: &Rc<RefCell<Context>>, kind: DeviceKind, name: &str, vol_percentage: f64) {
     let Some(ins) = ready_introspector(ctx) else {
         return;
     };
     let ctx_weak = Rc::downgrade(ctx);
-    ins.get_sink_info_by_name(name, move |list| {
-        if let Some(sink_info) = drain_list(list) {
-            let index = sink_info.index;
-            let mut channel_volumes = sink_info.volume;
-            calculate_volume(&mut channel_volumes, vol_percentage);
-            if let Some(mut ins) = ctx_weak.upgrade().and_then(|c| ready_introspector(&c)) {
-                ins.set_sink_volume_by_index(index, &channel_volumes, None);
-            }
+    match kind {
+        DeviceKind::Sink => {
+            ins.get_sink_info_by_name(name, move |list| {
+                if let Some(sink_info) = drain_list(list) {
+                    let index = sink_info.index;
+                    let mut channel_volumes = sink_info.volume;
+                    calculate_volume(&mut channel_volumes, vol_percentage);
+                    if let Some(mut ins) = ctx_weak.upgrade().and_then(|c| ready_introspector(&c)) {
+                        ins.set_sink_volume_by_index(index, &channel_volumes, None);
+                    }
+                }
+            });
         }
-    });
-}
-
-fn change_source_vol(ctx: &Rc<RefCell<Context>>, name: &str, vol_percentage: f64) {
-    let Some(ins) = ready_introspector(ctx) else {
-        return;
-    };
-    let ctx_weak = Rc::downgrade(ctx);
-    ins.get_source_info_by_name(name, move |list| {
-        if let Some(source_info) = drain_list(list) {
-            let index = source_info.index;
-            let mut channel_volumes = source_info.volume;
-            calculate_volume(&mut channel_volumes, vol_percentage);
-            if let Some(mut ins) = ctx_weak.upgrade().and_then(|c| ready_introspector(&c)) {
-                ins.set_source_volume_by_index(index, &channel_volumes, None);
-            }
+        DeviceKind::Source => {
+            ins.get_source_info_by_name(name, move |list| {
+                if let Some(source_info) = drain_list(list) {
+                    let index = source_info.index;
+                    let mut channel_volumes = source_info.volume;
+                    calculate_volume(&mut channel_volumes, vol_percentage);
+                    if let Some(mut ins) = ctx_weak.upgrade().and_then(|c| ready_introspector(&c)) {
+                        ins.set_source_volume_by_index(index, &channel_volumes, None);
+                    }
+                }
+            });
         }
-    });
-}
-
-fn apply_vol(ctx: &Rc<RefCell<Context>>, target: ResolvedDevice, vol: f64) {
-    match target {
-        ResolvedDevice::Sink(name) => change_sink_vol(ctx, &name, vol),
-        ResolvedDevice::Source(name) => change_source_vol(ctx, &name, vol),
     }
 }
 
-fn apply_mute(ctx: &Rc<RefCell<Context>>, target: ResolvedDevice, mute: bool) {
+fn apply_mute(ctx: &Rc<RefCell<Context>>, kind: DeviceKind, name: &str, mute: bool) {
     let Some(mut ins) = ready_introspector(ctx) else {
         return;
     };
-    match target {
-        ResolvedDevice::Sink(name) => {
-            ins.set_sink_mute_by_name(&name, mute, None);
+    match kind {
+        DeviceKind::Sink => {
+            ins.set_sink_mute_by_name(name, mute, None);
         }
-        ResolvedDevice::Source(name) => {
-            ins.set_source_mute_by_name(&name, mute, None);
+        DeviceKind::Source => {
+            ins.set_source_mute_by_name(name, mute, None);
         }
     }
 }
@@ -188,18 +184,17 @@ fn sink_cb(list_result: ListResult<&SinkInfo>, pa: &Rc<RefCell<PA>>, ctx: &Weak<
     if !ctx.upgrade().is_some_and(|c| is_context_ready(&c)) {
         return;
     }
-    if let Some(sink_info) = drain_list(list_result) {
-        let Some(name) = sink_info.name.as_deref() else {
+    if let Some(info) = drain_list(list_result) {
+        let Some(name) = info.name.as_deref() else {
             return;
         };
-        let avg = get_avg_volume(sink_info.volume);
-        pa.borrow_mut().call(
-            PulseAudioDevice::NamedSink(name.to_string()),
-            VInfo {
-                vol: avg,
-                is_muted: sink_info.mute,
-            },
-        );
+        let label = resolve_label(info.description.as_deref(), name);
+        let volume = VInfo {
+            vol: get_avg_volume(info.volume),
+            is_muted: info.mute,
+        };
+        pa.borrow_mut()
+            .update_device(DeviceKind::Sink, info.index, name, label, volume);
     }
 }
 
@@ -211,18 +206,17 @@ fn source_cb(
     if !ctx.upgrade().is_some_and(|c| is_context_ready(&c)) {
         return;
     }
-    if let Some(source_info) = drain_list(list_result) {
-        let Some(name) = source_info.name.as_deref() else {
+    if let Some(info) = drain_list(list_result) {
+        let Some(name) = info.name.as_deref() else {
             return;
         };
-        let avg = get_avg_volume(source_info.volume);
-        pa.borrow_mut().call(
-            PulseAudioDevice::NamedSource(name.to_string()),
-            VInfo {
-                vol: avg,
-                is_muted: source_info.mute,
-            },
-        );
+        let label = resolve_label(info.description.as_deref(), name);
+        let volume = VInfo {
+            vol: get_avg_volume(info.volume),
+            is_muted: info.mute,
+        };
+        pa.borrow_mut()
+            .update_device(DeviceKind::Source, info.index, name, label, volume);
     }
 }
 
@@ -231,38 +225,37 @@ fn server_cb(server_info: &ServerInfo, pa: &Rc<RefCell<PA>>, ctx: &Weak<RefCell<
         return;
     }
 
-    let default_sink = server_info.default_sink_name.as_deref().map(str::to_string);
-    let default_source = server_info
-        .default_source_name
-        .as_deref()
-        .map(str::to_string);
+    let default_sink = server_info.default_sink_name.as_deref();
+    let default_source = server_info.default_source_name.as_deref();
 
-    {
+    let (need_sink, need_source) = {
         let mut pa_mut = pa.borrow_mut();
-        pa_mut.devices.default_sink = default_sink.clone();
-        pa_mut.devices.default_source = default_source.clone();
-    }
+        (
+            pa_mut.set_default(DeviceKind::Sink, default_sink),
+            pa_mut.set_default(DeviceKind::Source, default_source),
+        )
+    };
 
-    if let Some(name) = default_sink {
+    if let (true, Some(name)) = (need_sink, default_sink) {
         if let Some(ins) = ctx.upgrade().and_then(|c| ready_introspector(&c)) {
             let pa_cb = Rc::clone(pa);
             let ctx_cb = Weak::clone(ctx);
-            ins.get_sink_info_by_name(&name, move |list| sink_cb(list, &pa_cb, &ctx_cb));
+            ins.get_sink_info_by_name(name, move |list| sink_cb(list, &pa_cb, &ctx_cb));
         }
     }
 
-    if let Some(name) = default_source {
+    if let (true, Some(name)) = (need_source, default_source) {
         if let Some(ins) = ctx.upgrade().and_then(|c| ready_introspector(&c)) {
             let pa_cb = Rc::clone(pa);
             let ctx_cb = Weak::clone(ctx);
-            ins.get_source_info_by_name(&name, move |list| source_cb(list, &pa_cb, &ctx_cb));
+            ins.get_source_info_by_name(name, move |list| source_cb(list, &pa_cb, &ctx_cb));
         }
     }
 }
 
 fn subscribe_cb(
     facility: Option<Facility>,
-    _: Option<Operation>,
+    op: Option<Operation>,
     index: u32,
     pa: &Rc<RefCell<PA>>,
     ctx: &Weak<RefCell<Context>>,
@@ -274,18 +267,24 @@ fn subscribe_cb(
         return;
     };
 
-    match facility {
-        Facility::Sink => {
+    match (facility, op) {
+        (Facility::Sink, Some(Operation::Removed)) => {
+            pa.borrow_mut().remove_device(DeviceKind::Sink, index);
+        }
+        (Facility::Source, Some(Operation::Removed)) => {
+            pa.borrow_mut().remove_device(DeviceKind::Source, index);
+        }
+        (Facility::Sink, _) => {
             let pa_cb = Rc::clone(pa);
             let ctx_cb = Weak::clone(ctx);
             ins.get_sink_info_by_index(index, move |list| sink_cb(list, &pa_cb, &ctx_cb));
         }
-        Facility::Source => {
+        (Facility::Source, _) => {
             let pa_cb = Rc::clone(pa);
             let ctx_cb = Weak::clone(ctx);
             ins.get_source_info_by_index(index, move |list| source_cb(list, &pa_cb, &ctx_cb));
         }
-        Facility::Server => {
+        (Facility::Server, _) => {
             let pa_cb = Rc::clone(pa);
             let ctx_cb = Weak::clone(ctx);
             ins.get_server_info(move |info| server_cb(info, &pa_cb, &ctx_cb));
@@ -346,30 +345,28 @@ pub(super) fn handle_command(
     active_ctx: Option<&Rc<RefCell<Context>>>,
 ) {
     match cmd {
-        PaCommand::Register { id, cb, device } => {
-            pa.borrow_mut().add_cb(id, cb, device);
+        PaCommand::Register { id, cb, kind, name } => {
+            pa.borrow_mut().add_cb(id, cb, kind, name);
         }
         PaCommand::Unregister { id } => {
             pa.borrow_mut().remove_cb(id);
         }
-        PaCommand::SetVol { device, vol } => {
+        PaCommand::SetVol { kind, name, vol } => {
             let Some(ctx) = active_ctx.filter(|c| is_context_ready(c)) else {
                 log::debug!("PulseAudio context is not ready, ignoring set_vol");
                 return;
             };
-            let target = pa.borrow().resolve_device(device);
-            if let Some(target) = target {
-                apply_vol(ctx, target, vol);
+            if pa.borrow().has_device(kind, &name) {
+                apply_vol(ctx, kind, &name, vol);
             }
         }
-        PaCommand::SetMute { device, mute } => {
+        PaCommand::SetMute { kind, name, mute } => {
             let Some(ctx) = active_ctx.filter(|c| is_context_ready(c)) else {
                 log::debug!("PulseAudio context is not ready, ignoring set_mute");
                 return;
             };
-            let target = pa.borrow().resolve_device(device);
-            if let Some(target) = target {
-                apply_mute(ctx, target, mute);
+            if pa.borrow().has_device(kind, &name) {
+                apply_mute(ctx, kind, &name, mute);
             }
         }
     }
@@ -522,7 +519,7 @@ pub(super) async fn run_pulseaudio_actor_with_config(
         {
             SessionOutcome::ChannelClosed => break,
             SessionOutcome::Disconnected { was_ready } => {
-                pa.borrow_mut().reset_devices();
+                pa.borrow_mut().on_disconnect();
                 let (delay, next_backoff) = policy.on_disconnect(backoff, was_ready);
                 backoff = next_backoff;
                 log::warn!("PulseAudio disconnected, retrying in {delay:?}");

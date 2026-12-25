@@ -1,8 +1,9 @@
 use cairo::ImageSurface;
 use cosmic_text::Color;
 use smithay_client_toolkit::seat::pointer::BTN_RIGHT;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::{cell::Cell, rc::Rc};
 use util::color::color_transition;
 
 use super::base::{
@@ -19,7 +20,7 @@ use crate::{
 
 use backend::pulseaudio::{
     change::{set_mute, set_vol},
-    PulseAudioDevice, VInfo,
+    AudioEvent, CallbackID, DeviceInfo, DeviceKind, VInfo,
 };
 use config::def::widgets::slide::{base::SlideConfig, preset::PulseAudioConfig};
 
@@ -47,11 +48,17 @@ impl Progress {
     }
 }
 
+#[derive(Debug, Default)]
+struct ActiveTarget {
+    device: Option<DeviceInfo>,
+    debounce_ctx: Option<Arc<()>>,
+}
+
 #[derive(Debug)]
 pub struct PulseAudioContext {
-    backend_id: Option<i32>,
-    device: PulseAudioDevice,
-    debounce_ctx: Option<Arc<()>>,
+    backend_id: Option<CallbackID>,
+    kind: DeviceKind,
+    target: Rc<RefCell<ActiveTarget>>,
 
     non_mute_color: Color,
     mute_color: Color,
@@ -88,18 +95,27 @@ impl WidgetContext for PulseAudioContext {
     }
 
     fn on_mouse_event(&mut self, _: &MouseStateData, event: MouseEvent) -> bool {
+        let device_name = self.target.borrow().device.as_ref().map(|d| d.name.clone());
+        let Some(device_name) = device_name else {
+            return false;
+        };
+
         if let MouseEvent::Release(_, BTN_RIGHT) = event {
-            set_mute(self.device.clone(), !self.progress_state.data().is_muted());
+            set_mute(
+                self.kind,
+                device_name.clone(),
+                !self.progress_state.data().is_muted(),
+            );
         }
 
         if let Some(p) = self
             .progress_state
-            .if_change_progress(event.clone(), !self.only_redraw_on_internal_update)
+            .if_change_progress(event, !self.only_redraw_on_internal_update)
         {
             // debounce
             let ctx = Arc::new(());
-            set_vol(self.device.clone(), p, std::sync::Arc::downgrade(&ctx));
-            self.debounce_ctx = Some(ctx);
+            set_vol(self.kind, device_name, p, Arc::downgrade(&ctx));
+            self.target.borrow_mut().debounce_ctx = Some(ctx);
             !self.only_redraw_on_internal_update
         } else {
             false
@@ -111,7 +127,8 @@ fn common(
     builder: &mut WidgetBuilder,
     w_conf: SlideConfig,
     preset_conf: PulseAudioConfig,
-    device: PulseAudioDevice,
+    kind: DeviceKind,
+    device_name: Option<String>,
 ) -> impl WidgetContext {
     // TODO: PUT TIME COST INTO CONFIG?
     let mute_animation = builder.new_animation(200, preset_conf.animation_curve);
@@ -120,36 +137,68 @@ fn common(
     let non_mute_text_color = w_conf.bg_text_color.unwrap_or(w_conf.fg_color);
     let mute_text_color = preset_conf.mute_text_color;
     let vinfo = Rc::new(Cell::new(VInfo::default()));
+    let target = Rc::new(RefCell::new(ActiveTarget::default()));
 
     let vinfo_weak = Rc::downgrade(&vinfo);
     let mute_animation_weak = mute_animation.downgrade();
-    let redraw_signal = builder.make_redraw_channel(move |_, vinfo: VInfo| {
+    let target_weak = Rc::downgrade(&target);
+    let redraw_signal = builder.make_redraw_channel(move |_, event: AudioEvent| {
         let Some(vinfo_old) = vinfo_weak.upgrade() else {
             return;
         };
         let Some(mute_animation) = mute_animation_weak.upgrade() else {
             return;
         };
+        let Some(target) = target_weak.upgrade() else {
+            return;
+        };
 
-        if vinfo_old.get().is_muted != vinfo.is_muted {
-            mute_animation
-                .borrow_mut()
-                .set_direction(vinfo.is_muted.into());
+        let apply_volume = |volume: VInfo| {
+            if vinfo_old.get().is_muted != volume.is_muted {
+                mute_animation
+                    .borrow_mut()
+                    .set_direction(volume.is_muted.into());
+            }
+            vinfo_old.set(volume);
+        };
+
+        match event {
+            AudioEvent::DeviceChanged { device, volume } => {
+                {
+                    let mut target_mut = target.borrow_mut();
+                    if target_mut.device.as_ref().map(|d| d.name.as_str())
+                        != Some(device.name.as_str())
+                    {
+                        target_mut.debounce_ctx = None;
+                    }
+                    target_mut.device = Some(device);
+                }
+                apply_volume(volume);
+            }
+            AudioEvent::VolumeChanged(volume) => apply_volume(volume),
+            AudioEvent::Unavailable => {
+                let mut target_mut = target.borrow_mut();
+                target_mut.device = None;
+                target_mut.debounce_ctx = None;
+            }
         }
-        vinfo_old.set(vinfo);
     });
-    let backend_id = match backend::pulseaudio::register_callback(redraw_signal, device.clone()) {
-        Ok(id) => Some(id),
-        Err(e) => {
-            log::error!("Failed to register PulseAudio callback for {device:?}: {e}");
-            None
-        }
-    };
+    let backend_id =
+        match backend::pulseaudio::register_callback(redraw_signal, kind, device_name.clone()) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                log::error!(
+                    "Failed to register PulseAudio callback for ({kind:?}, {device_name:?}): {e}"
+                );
+                None
+            }
+        };
 
     let edge = builder.common_config.edge;
     PulseAudioContext {
         backend_id,
-        device,
+        kind,
+        target,
         non_mute_color,
         mute_color,
         non_mute_text_color,
@@ -158,7 +207,6 @@ fn common(
         draw_conf: DrawConfig::new(edge, &w_conf),
         progress_state: setup_event(edge, &w_conf, vinfo.into()),
         only_redraw_on_internal_update: w_conf.redraw_only_on_internal_update,
-        debounce_ctx: None,
     }
 }
 
@@ -167,14 +215,8 @@ pub fn speaker(
     w_conf: SlideConfig,
     mut preset_conf: PulseAudioConfig,
 ) -> impl WidgetContext {
-    let device = preset_conf
-        .device
-        .take()
-        .map_or(PulseAudioDevice::DefaultSink, |name| {
-            PulseAudioDevice::NamedSink(name)
-        });
-
-    common(builder, w_conf, preset_conf, device)
+    let device_name = preset_conf.device.take();
+    common(builder, w_conf, preset_conf, DeviceKind::Sink, device_name)
 }
 
 pub fn microphone(
@@ -182,12 +224,12 @@ pub fn microphone(
     w_conf: SlideConfig,
     mut preset_conf: PulseAudioConfig,
 ) -> impl WidgetContext {
-    let device = preset_conf
-        .device
-        .take()
-        .map_or(PulseAudioDevice::DefaultSource, |name| {
-            PulseAudioDevice::NamedSource(name)
-        });
-
-    common(builder, w_conf, preset_conf, device)
+    let device_name = preset_conf.device.take();
+    common(
+        builder,
+        w_conf,
+        preset_conf,
+        DeviceKind::Source,
+        device_name,
+    )
 }
