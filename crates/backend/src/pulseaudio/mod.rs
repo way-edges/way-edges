@@ -101,6 +101,10 @@ impl PA {
     }
     fn remove_cb(&mut self, key: i32) {
         self.cbs.remove_entry(&key);
+        self.device_map.retain(|_, ids| {
+            ids.remove(&key);
+            !ids.is_empty()
+        });
     }
 }
 
