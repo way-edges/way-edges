@@ -64,6 +64,12 @@ pub struct PulseAudioContext {
     progress_state: ProgressState<Progress>,
     only_redraw_on_internal_update: bool,
 }
+impl Drop for PulseAudioContext {
+    fn drop(&mut self) {
+        backend::pulseaudio::unregister_callback(self.backend_id);
+    }
+}
+
 impl WidgetContext for PulseAudioContext {
     fn redraw(&mut self) -> ImageSurface {
         let mute_y = self.mute_animation.borrow_mut().progress();
