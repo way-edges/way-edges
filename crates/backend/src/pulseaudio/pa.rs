@@ -1,6 +1,7 @@
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
+    task::Poll,
     time::Duration,
 };
 
@@ -9,9 +10,9 @@ use libpulse_binding::{
     self as pulse,
     callbacks::ListResult,
     context::{
-        introspect::{ServerInfo, SinkInfo, SourceInfo},
+        introspect::{Introspector, ServerInfo, SinkInfo, SourceInfo},
         subscribe::{Facility, InterestMaskSet, Operation},
-        Context, FlagSet,
+        Context, FlagSet, State,
     },
     volume::{ChannelVolumes, Volume},
 };
@@ -24,11 +25,13 @@ use super::{change, PaCommand, PA};
 
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReconnectPolicy {
     pub(super) initial_delay: Duration,
     pub(super) max_delay: Duration,
+    pub(super) connect_timeout: Duration,
 }
 
 impl Default for ReconnectPolicy {
@@ -36,6 +39,7 @@ impl Default for ReconnectPolicy {
         Self {
             initial_delay: INITIAL_RECONNECT_DELAY,
             max_delay: MAX_RECONNECT_DELAY,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
 }
@@ -43,6 +47,52 @@ impl Default for ReconnectPolicy {
 impl ReconnectPolicy {
     pub(super) fn next_delay(&self, current: Duration) -> Duration {
         current.saturating_mul(2).min(self.max_delay)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MainloopEvent {
+    Ticked,
+    BecameReady,
+    Disconnected(State),
+    MainloopExited(pulse::def::Retval),
+}
+
+/// Evaluates one `TokioMain::tick` poll alongside live `Context` state.
+///
+/// `TokioMain::tick` does not return `Poll::Ready` when an `Item::Defer` callback
+/// transitions `Context` to `Failed` / `Terminated` / `Ready`, so live state must
+/// be checked even on `Poll::Pending`.
+pub(super) fn evaluate_tick(
+    tick_poll: Poll<Option<pulse::def::Retval>>,
+    state: State,
+    initialized: bool,
+) -> Poll<MainloopEvent> {
+    if let Poll::Ready(Some(retval)) = tick_poll {
+        return Poll::Ready(MainloopEvent::MainloopExited(retval));
+    }
+
+    match state {
+        State::Ready if !initialized => Poll::Ready(MainloopEvent::BecameReady),
+        State::Failed | State::Terminated => Poll::Ready(MainloopEvent::Disconnected(state)),
+        _ => match tick_poll {
+            Poll::Ready(None) => Poll::Ready(MainloopEvent::Ticked),
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(_)) => unreachable!(),
+        },
+    }
+}
+
+pub(super) fn is_context_ready(ctx: &Rc<RefCell<Context>>) -> bool {
+    ctx.borrow().get_state() == State::Ready
+}
+
+pub(super) fn ready_introspector(ctx: &Rc<RefCell<Context>>) -> Option<Introspector> {
+    let ctx_ref = ctx.borrow();
+    if ctx_ref.get_state() == State::Ready {
+        Some(ctx_ref.introspect())
+    } else {
+        None
     }
 }
 
@@ -75,12 +125,17 @@ pub(super) fn drain_list<'a, T: 'a>(ls: ListResult<&'a T>) -> Option<&'a T> {
     }
 }
 
-fn sink_cb(list_result: ListResult<&SinkInfo>, pa: &Rc<RefCell<PA>>) {
+fn sink_cb(list_result: ListResult<&SinkInfo>, pa: &Rc<RefCell<PA>>, ctx: &Weak<RefCell<Context>>) {
+    if !ctx.upgrade().is_some_and(|c| is_context_ready(&c)) {
+        return;
+    }
     if let Some(sink_info) = drain_list(list_result) {
+        let Some(name) = sink_info.name.as_deref() else {
+            return;
+        };
         let avg = get_avg_volume(sink_info.volume);
-        let desc = sink_info.name.clone().unwrap().to_string();
         pa.borrow_mut().call(
-            PulseAudioDevice::NamedSink(desc),
+            PulseAudioDevice::NamedSink(name.to_string()),
             VInfo {
                 vol: avg,
                 is_muted: sink_info.mute,
@@ -89,13 +144,21 @@ fn sink_cb(list_result: ListResult<&SinkInfo>, pa: &Rc<RefCell<PA>>) {
     }
 }
 
-fn source_cb(list_result: ListResult<&SourceInfo>, pa: &Rc<RefCell<PA>>) {
+fn source_cb(
+    list_result: ListResult<&SourceInfo>,
+    pa: &Rc<RefCell<PA>>,
+    ctx: &Weak<RefCell<Context>>,
+) {
+    if !ctx.upgrade().is_some_and(|c| is_context_ready(&c)) {
+        return;
+    }
     if let Some(source_info) = drain_list(list_result) {
+        let Some(name) = source_info.name.as_deref() else {
+            return;
+        };
         let avg = get_avg_volume(source_info.volume);
-        let desc = source_info.name.clone().unwrap().to_string();
-
         pa.borrow_mut().call(
-            PulseAudioDevice::NamedSource(desc),
+            PulseAudioDevice::NamedSource(name.to_string()),
             VInfo {
                 vol: avg,
                 is_muted: source_info.mute,
@@ -105,25 +168,35 @@ fn source_cb(list_result: ListResult<&SourceInfo>, pa: &Rc<RefCell<PA>>) {
 }
 
 fn server_cb(server_info: &ServerInfo, pa: &Rc<RefCell<PA>>, ctx: &Weak<RefCell<Context>>) {
-    if let Some(name) = &server_info.default_sink_name {
-        let name = name.to_string();
-        pa.borrow_mut().set_default_sink(name.clone());
-        if let Some(ctx) = ctx.upgrade() {
+    if !ctx.upgrade().is_some_and(|c| is_context_ready(&c)) {
+        return;
+    }
+
+    let default_sink = server_info.default_sink_name.as_deref().map(str::to_string);
+    let default_source = server_info
+        .default_source_name
+        .as_deref()
+        .map(str::to_string);
+
+    {
+        let mut pa_mut = pa.borrow_mut();
+        pa_mut.set_default_sink(default_sink.clone());
+        pa_mut.set_default_source(default_source.clone());
+    }
+
+    if let Some(name) = default_sink {
+        if let Some(ins) = ctx.upgrade().and_then(|c| ready_introspector(&c)) {
             let pa_cb = Rc::clone(pa);
-            ctx.borrow()
-                .introspect()
-                .get_sink_info_by_name(&name, move |list| sink_cb(list, &pa_cb));
+            let ctx_cb = Weak::clone(ctx);
+            ins.get_sink_info_by_name(&name, move |list| sink_cb(list, &pa_cb, &ctx_cb));
         }
     }
 
-    if let Some(name) = &server_info.default_source_name {
-        let name = name.to_string();
-        pa.borrow_mut().set_default_source(name.clone());
-        if let Some(ctx) = ctx.upgrade() {
+    if let Some(name) = default_source {
+        if let Some(ins) = ctx.upgrade().and_then(|c| ready_introspector(&c)) {
             let pa_cb = Rc::clone(pa);
-            ctx.borrow()
-                .introspect()
-                .get_source_info_by_name(&name, move |list| source_cb(list, &pa_cb));
+            let ctx_cb = Weak::clone(ctx);
+            ins.get_source_info_by_name(&name, move |list| source_cb(list, &pa_cb, &ctx_cb));
         }
     }
 }
@@ -138,19 +211,20 @@ fn subscribe_cb(
     let Some(facility) = facility else {
         return;
     };
-    let Some(ctx_rc) = ctx.upgrade() else {
+    let Some(ins) = ctx.upgrade().and_then(|c| ready_introspector(&c)) else {
         return;
     };
 
-    let ins = ctx_rc.borrow().introspect();
     match facility {
         Facility::Sink => {
             let pa_cb = Rc::clone(pa);
-            ins.get_sink_info_by_index(index, move |list| sink_cb(list, &pa_cb));
+            let ctx_cb = Weak::clone(ctx);
+            ins.get_sink_info_by_index(index, move |list| sink_cb(list, &pa_cb, &ctx_cb));
         }
         Facility::Source => {
             let pa_cb = Rc::clone(pa);
-            ins.get_source_info_by_index(index, move |list| source_cb(list, &pa_cb));
+            let ctx_cb = Weak::clone(ctx);
+            ins.get_source_info_by_index(index, move |list| source_cb(list, &pa_cb, &ctx_cb));
         }
         Facility::Server => {
             let pa_cb = Rc::clone(pa);
@@ -165,6 +239,9 @@ fn setup_subscribe(ctx: &Rc<RefCell<Context>>, pa: &Rc<RefCell<PA>>) {
     let ctx_weak = Rc::downgrade(ctx);
     let pa_sub = Rc::clone(pa);
     let mut ctx_mut = ctx.borrow_mut();
+    if ctx_mut.get_state() != State::Ready {
+        return;
+    }
 
     ctx_mut.subscribe(
         InterestMaskSet::SINK | InterestMaskSet::SOURCE | InterestMaskSet::SERVER,
@@ -181,19 +258,20 @@ fn setup_subscribe(ctx: &Rc<RefCell<Context>>, pa: &Rc<RefCell<PA>>) {
 }
 
 fn get_initial_data(ctx: &Rc<RefCell<Context>>, pa: &Rc<RefCell<PA>>) {
-    let ins = ctx.borrow().introspect();
-    {
+    if let Some(ins) = ready_introspector(ctx) {
         let pa_cb = Rc::clone(pa);
         let ctx_weak = Rc::downgrade(ctx);
         ins.get_server_info(move |info| server_cb(info, &pa_cb, &ctx_weak));
     }
-    {
+    if let Some(ins) = ready_introspector(ctx) {
         let pa_cb = Rc::clone(pa);
-        ins.get_sink_info_list(move |list| sink_cb(list, &pa_cb));
+        let ctx_weak = Rc::downgrade(ctx);
+        ins.get_sink_info_list(move |list| sink_cb(list, &pa_cb, &ctx_weak));
     }
-    {
+    if let Some(ins) = ready_introspector(ctx) {
         let pa_cb = Rc::clone(pa);
-        ins.get_source_info_list(move |list| source_cb(list, &pa_cb));
+        let ctx_weak = Rc::downgrade(ctx);
+        ins.get_source_info_list(move |list| source_cb(list, &pa_cb, &ctx_weak));
     }
 }
 
@@ -216,7 +294,7 @@ pub(super) fn handle_command(
             pa.borrow_mut().remove_cb(id);
         }
         PaCommand::SetVol { device, vol } => {
-            let Some(ctx) = active_ctx else {
+            let Some(ctx) = active_ctx.filter(|c| is_context_ready(c)) else {
                 log::debug!("PulseAudio context is not ready, ignoring set_vol");
                 return;
             };
@@ -226,7 +304,7 @@ pub(super) fn handle_command(
             }
         }
         PaCommand::SetMute { device, mute } => {
-            let Some(ctx) = active_ctx else {
+            let Some(ctx) = active_ctx.filter(|c| is_context_ready(c)) else {
                 log::debug!("PulseAudio context is not ready, ignoring set_mute");
                 return;
             };
@@ -238,6 +316,48 @@ pub(super) fn handle_command(
     }
 }
 
+/// Owns a single PulseAudio `Context` and its `TokioMain`, guaranteeing teardown order.
+struct ConnectionHandle {
+    // Field order matches drop order: `ctx` is always dropped before `mainloop`.
+    ctx: Option<Rc<RefCell<Context>>>,
+    mainloop: TokioMain,
+}
+
+impl ConnectionHandle {
+    fn new() -> Option<Self> {
+        let mainloop = TokioMain::new();
+        let context = Context::new(&mainloop, "Volume Monitor")?;
+        Some(Self {
+            ctx: Some(Rc::new(RefCell::new(context))),
+            mainloop,
+        })
+    }
+
+    fn ctx(&self) -> &Rc<RefCell<Context>> {
+        self.ctx
+            .as_ref()
+            .expect("ConnectionHandle context is always present before drop")
+    }
+}
+
+impl Drop for ConnectionHandle {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.ctx.take() {
+            {
+                let mut ctx_mut = ctx.borrow_mut();
+                ctx_mut.set_subscribe_callback(None);
+                if !matches!(ctx_mut.get_state(), State::Unconnected | State::Terminated) {
+                    ctx_mut.disconnect();
+                }
+            }
+            debug_assert_eq!(Rc::strong_count(&ctx), 1);
+            drop(ctx);
+        }
+        // Sweep dead mainloop items marked by pa_context_unref so C destroy callbacks run.
+        let _ = std::future::poll_fn(|cx| self.mainloop.tick(cx)).now_or_never();
+    }
+}
+
 enum SessionOutcome {
     ChannelClosed,
     Disconnected { was_ready: bool },
@@ -245,71 +365,68 @@ enum SessionOutcome {
 
 async fn run_connection_session(
     server: Option<&str>,
+    connect_timeout: Duration,
     rx: &mut mpsc::UnboundedReceiver<PaCommand>,
     pa: &Rc<RefCell<PA>>,
 ) -> SessionOutcome {
-    // Declare mainloop before context so context drops while mainloop is still alive.
-    let mut mainloop = TokioMain::new();
-    let Some(context) = Context::new(&mainloop, "Volume Monitor") else {
+    let Some(mut conn) = ConnectionHandle::new() else {
         log::error!("Failed to create PulseAudio context");
         return SessionOutcome::Disconnected { was_ready: false };
     };
-    let ctx = Rc::new(RefCell::new(context));
-    let connect_res = ctx.borrow_mut().connect(server, FlagSet::NOFLAGS, None);
+
+    let connect_res = conn
+        .ctx()
+        .borrow_mut()
+        .connect(server, FlagSet::NOFLAGS, None);
     if let Err(e) = connect_res {
         log::error!("Failed to connect context: {e}");
-        drop(ctx);
-        let _ = std::future::poll_fn(|cx| mainloop.tick(cx)).now_or_never();
-        drop(mainloop);
         return SessionOutcome::Disconnected { was_ready: false };
     }
 
-    let mut ready = false;
-    let outcome = loop {
+    let connect_deadline = tokio::time::sleep(connect_timeout);
+    tokio::pin!(connect_deadline);
+
+    let mut initialized = false;
+    loop {
         tokio::select! {
-            tick_res = std::future::poll_fn(|cx| mainloop.tick(cx)) => {
-                if let Some(retval) = tick_res {
-                    log::error!("Pulse mainloop exited with retval: {retval:?}");
-                    break SessionOutcome::Disconnected { was_ready: ready };
-                }
-                let state = ctx.borrow().get_state();
-                match state {
-                    pulse::context::State::Ready if !ready => {
-                        ready = true;
-                        with_pulse_audio_connected(&ctx, pa);
+            event = std::future::poll_fn(|cx| {
+                let tick_poll = conn.mainloop.tick(cx);
+                let state = conn.ctx().borrow().get_state();
+                evaluate_tick(tick_poll, state, initialized)
+            }) => {
+                match event {
+                    MainloopEvent::Ticked => {}
+                    MainloopEvent::BecameReady => {
+                        initialized = true;
+                        with_pulse_audio_connected(conn.ctx(), pa);
                     }
-                    pulse::context::State::Failed | pulse::context::State::Terminated => {
+                    MainloopEvent::Disconnected(state) => {
                         log::error!("Pulse context {:?}, scheduling reconnect", state);
-                        break SessionOutcome::Disconnected { was_ready: ready };
+                        return SessionOutcome::Disconnected { was_ready: initialized };
                     }
-                    _ => {}
+                    MainloopEvent::MainloopExited(retval) => {
+                        log::error!("Pulse mainloop exited with retval: {retval:?}");
+                        return SessionOutcome::Disconnected { was_ready: initialized };
+                    }
                 }
+            }
+            _ = &mut connect_deadline, if !initialized => {
+                log::warn!(
+                    "PulseAudio connection timed out after {connect_timeout:?}, scheduling reconnect"
+                );
+                return SessionOutcome::Disconnected { was_ready: false };
             }
             cmd = rx.recv() => {
                 match cmd {
                     Some(cmd) => {
-                        let active_ctx = if ready { Some(&ctx) } else { None };
+                        let active_ctx = if initialized { Some(conn.ctx()) } else { None };
                         handle_command(cmd, pa, active_ctx);
                     }
-                    None => break SessionOutcome::ChannelClosed,
+                    None => return SessionOutcome::ChannelClosed,
                 }
             }
         }
-    };
-
-    // Release callback closures and disconnect before dropping Context and TokioMain.
-    {
-        let mut ctx_mut = ctx.borrow_mut();
-        ctx_mut.set_subscribe_callback(None);
-        ctx_mut.disconnect();
     }
-    debug_assert_eq!(Rc::strong_count(&ctx), 1);
-    drop(ctx);
-    // Sweep dead mainloop items marked by pa_context_unref so destroy callbacks run cleanly.
-    let _ = std::future::poll_fn(|cx| mainloop.tick(cx)).now_or_never();
-    drop(mainloop);
-
-    outcome
 }
 
 /// Wait for `delay` while continuing to handle Register/Unregister and ignoring control commands.
@@ -342,7 +459,8 @@ pub(super) async fn run_pulseaudio_actor_with_config(
     let mut backoff = policy.initial_delay;
 
     loop {
-        match run_connection_session(server.as_deref(), &mut rx, &pa).await {
+        match run_connection_session(server.as_deref(), policy.connect_timeout, &mut rx, &pa).await
+        {
             SessionOutcome::ChannelClosed => break,
             SessionOutcome::Disconnected { was_ready } => {
                 pa.borrow_mut().clear_runtime_state();

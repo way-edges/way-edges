@@ -16,43 +16,37 @@ fn calculate_volumn(channel_volumns: &mut ChannelVolumes, vol_percentage: f64) {
 }
 
 fn change_sink_vol(ctx: &Rc<RefCell<Context>>, name: &str, vol_percentage: f64) {
+    let Some(ins) = pa::ready_introspector(ctx) else {
+        return;
+    };
     let ctx_weak = Rc::downgrade(ctx);
-    ctx.borrow()
-        .introspect()
-        .get_sink_info_by_name(name, move |list| {
-            if let Some(sink_info) = pa::drain_list(list) {
-                let index = sink_info.index;
-                let mut channel_volumns = sink_info.volume;
-                calculate_volumn(&mut channel_volumns, vol_percentage);
-                if let Some(ctx) = ctx_weak.upgrade() {
-                    ctx.borrow().introspect().set_sink_volume_by_index(
-                        index,
-                        &channel_volumns,
-                        None,
-                    );
-                }
+    ins.get_sink_info_by_name(name, move |list| {
+        if let Some(sink_info) = pa::drain_list(list) {
+            let index = sink_info.index;
+            let mut channel_volumns = sink_info.volume;
+            calculate_volumn(&mut channel_volumns, vol_percentage);
+            if let Some(mut ins) = ctx_weak.upgrade().and_then(|c| pa::ready_introspector(&c)) {
+                ins.set_sink_volume_by_index(index, &channel_volumns, None);
             }
-        });
+        }
+    });
 }
 
 fn change_source_vol(ctx: &Rc<RefCell<Context>>, name: &str, vol_percentage: f64) {
+    let Some(ins) = pa::ready_introspector(ctx) else {
+        return;
+    };
     let ctx_weak = Rc::downgrade(ctx);
-    ctx.borrow()
-        .introspect()
-        .get_source_info_by_name(name, move |list| {
-            if let Some(source_info) = pa::drain_list(list) {
-                let index = source_info.index;
-                let mut channel_volumns = source_info.volume;
-                calculate_volumn(&mut channel_volumns, vol_percentage);
-                if let Some(ctx) = ctx_weak.upgrade() {
-                    ctx.borrow().introspect().set_source_volume_by_index(
-                        index,
-                        &channel_volumns,
-                        None,
-                    );
-                }
+    ins.get_source_info_by_name(name, move |list| {
+        if let Some(source_info) = pa::drain_list(list) {
+            let index = source_info.index;
+            let mut channel_volumns = source_info.volume;
+            calculate_volumn(&mut channel_volumns, vol_percentage);
+            if let Some(mut ins) = ctx_weak.upgrade().and_then(|c| pa::ready_introspector(&c)) {
+                ins.set_source_volume_by_index(index, &channel_volumns, None);
             }
-        });
+        }
+    });
 }
 
 pub(super) fn apply_vol(ctx: &Rc<RefCell<Context>>, target: ResolvedDevice, vol: f64) {
@@ -63,7 +57,9 @@ pub(super) fn apply_vol(ctx: &Rc<RefCell<Context>>, target: ResolvedDevice, vol:
 }
 
 pub(super) fn apply_mute(ctx: &Rc<RefCell<Context>>, target: ResolvedDevice, mute: bool) {
-    let mut ins = ctx.borrow().introspect();
+    let Some(mut ins) = pa::ready_introspector(ctx) else {
+        return;
+    };
     match target {
         ResolvedDevice::Sink(name) => {
             ins.set_sink_mute_by_name(&name, mute, None);

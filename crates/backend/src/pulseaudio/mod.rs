@@ -85,12 +85,12 @@ impl PA {
         self.default_source = None;
     }
 
-    pub(super) fn set_default_sink(&mut self, name: String) {
-        self.default_sink.replace(name);
+    pub(super) fn set_default_sink(&mut self, name: Option<String>) {
+        self.default_sink = name;
     }
 
-    pub(super) fn set_default_source(&mut self, name: String) {
-        self.default_source.replace(name);
+    pub(super) fn set_default_source(&mut self, name: Option<String>) {
+        self.default_source = name;
     }
 
     pub(super) fn resolve_device(&self, device: PulseAudioDevice) -> Option<ResolvedDevice> {
@@ -222,7 +222,8 @@ mod tests {
 
     use super::{
         pa::{
-            handle_command, run_pulseaudio_actor_with_config, wait_for_reconnect, ReconnectPolicy,
+            evaluate_tick, handle_command, run_pulseaudio_actor_with_config, wait_for_reconnect,
+            MainloopEvent, ReconnectPolicy,
         },
         *,
     };
@@ -230,7 +231,7 @@ mod tests {
     #[test]
     fn remove_cb_cleans_device_map_and_subsequent_events_do_not_panic() {
         let mut pa = PA::new();
-        pa.set_default_sink("sink0".to_string());
+        pa.set_default_sink(Some("sink0".to_string()));
 
         let (tx1, rx1) = channel::channel();
         let (tx2, rx2) = channel::channel();
@@ -272,7 +273,7 @@ mod tests {
     #[test]
     fn call_device_prunes_closed_channels_without_panicking() {
         let mut pa = PA::new();
-        pa.set_default_sink("sink0".to_string());
+        pa.set_default_sink(Some("sink0".to_string()));
 
         let (tx_dropped, rx_dropped) = channel::channel();
         let (tx_alive, rx_alive) = channel::channel();
@@ -294,7 +295,7 @@ mod tests {
     #[test]
     fn add_cb_sends_cached_vinfo_and_skips_dropped_receiver() {
         let mut pa = PA::new();
-        pa.set_default_source("src0".to_string());
+        pa.set_default_source(Some("src0".to_string()));
 
         let cached = VInfo {
             vol: 0.75,
@@ -316,8 +317,8 @@ mod tests {
     #[test]
     fn clear_runtime_state_preserves_callbacks_and_drops_stale_cache() {
         let mut pa = PA::new();
-        pa.set_default_sink("sink0".to_string());
-        pa.set_default_source("src0".to_string());
+        pa.set_default_sink(Some("sink0".to_string()));
+        pa.set_default_source(Some("src0".to_string()));
 
         let (tx_existing, rx_existing) = channel::channel();
         pa.add_cb(0, tx_existing, PulseAudioDevice::DefaultSink);
@@ -351,7 +352,7 @@ mod tests {
             vol: 0.9,
             is_muted: true,
         };
-        pa.set_default_sink("sink1".to_string());
+        pa.set_default_sink(Some("sink1".to_string()));
         pa.call(PulseAudioDevice::NamedSink("sink1".to_string()), new_info);
 
         assert_eq!(rx_existing.try_recv().unwrap(), new_info);
@@ -441,6 +442,7 @@ mod tests {
         let policy = ReconnectPolicy {
             initial_delay: Duration::from_millis(20),
             max_delay: Duration::from_millis(60),
+            connect_timeout: Duration::from_millis(200),
         };
 
         handle.spawn(async move {
@@ -635,6 +637,7 @@ mod tests {
         let policy = ReconnectPolicy {
             initial_delay: Duration::from_millis(100),
             max_delay: Duration::from_millis(500),
+            connect_timeout: Duration::from_secs(3),
         };
         handle.spawn(async move {
             tokio::task::spawn_local(async move {
@@ -782,5 +785,536 @@ mod tests {
         backend_thread.join().unwrap();
         pwp_guard.kill_and_wait();
         pw_guard.kill_and_wait();
+    }
+
+    #[test]
+    fn evaluate_tick_handles_pending_failures_ready_once_and_mainloop_exit() {
+        use std::task::Poll;
+
+        use libpulse_binding::{context::State, def::Retval};
+
+        // Pending tick with Failed / Terminated must wake immediately.
+        assert_eq!(
+            evaluate_tick(Poll::Pending, State::Failed, true),
+            Poll::Ready(MainloopEvent::Disconnected(State::Failed))
+        );
+        assert_eq!(
+            evaluate_tick(Poll::Pending, State::Terminated, true),
+            Poll::Ready(MainloopEvent::Disconnected(State::Terminated))
+        );
+        assert_eq!(
+            evaluate_tick(Poll::Pending, State::Failed, false),
+            Poll::Ready(MainloopEvent::Disconnected(State::Failed))
+        );
+
+        // First transition to Ready triggers initialization once, even on Pending tick.
+        assert_eq!(
+            evaluate_tick(Poll::Pending, State::Ready, false),
+            Poll::Ready(MainloopEvent::BecameReady)
+        );
+        assert_eq!(
+            evaluate_tick(Poll::Ready(None), State::Ready, false),
+            Poll::Ready(MainloopEvent::BecameReady)
+        );
+
+        // Once initialized, Ready + Pending must stay Pending (no busy loop).
+        assert_eq!(
+            evaluate_tick(Poll::Pending, State::Ready, true),
+            Poll::Pending
+        );
+        assert_eq!(
+            evaluate_tick(Poll::Pending, State::Connecting, false),
+            Poll::Pending
+        );
+
+        // Non-exit Ready(None) pumps mainloop without stalling.
+        assert_eq!(
+            evaluate_tick(Poll::Ready(None), State::Ready, true),
+            Poll::Ready(MainloopEvent::Ticked)
+        );
+
+        // Mainloop exit retval is never swallowed.
+        assert_eq!(
+            evaluate_tick(Poll::Ready(Some(Retval(7))), State::Ready, true),
+            Poll::Ready(MainloopEvent::MainloopExited(Retval(7)))
+        );
+        assert_eq!(
+            evaluate_tick(Poll::Ready(Some(Retval(0))), State::Failed, true),
+            Poll::Ready(MainloopEvent::MainloopExited(Retval(0)))
+        );
+    }
+
+    #[test]
+    fn handle_command_ignores_controls_on_non_ready_context_without_panicking() {
+        use libpulse_binding::context::Context;
+        use libpulse_tokio::TokioMain;
+
+        let rt = tokio::runtime::LocalRuntime::new().unwrap();
+        rt.block_on(async {
+            let mainloop = TokioMain::new();
+            let ctx = Rc::new(RefCell::new(
+                Context::new(&mainloop, "NonReadyTest").expect("create context"),
+            ));
+            let pa = Rc::new(RefCell::new(PA::new()));
+            pa.borrow_mut().set_default_sink(Some("sink0".to_string()));
+
+            // Context is Unconnected (not Ready); passing Some(&ctx) must NOT call into
+            // libpulse Operation::from_raw (which would panic on null pointer).
+            handle_command(
+                PaCommand::SetVol {
+                    device: PulseAudioDevice::DefaultSink,
+                    vol: 0.5,
+                },
+                &pa,
+                Some(&ctx),
+            );
+            handle_command(
+                PaCommand::SetMute {
+                    device: PulseAudioDevice::NamedSink("sink0".to_string()),
+                    mute: true,
+                },
+                &pa,
+                Some(&ctx),
+            );
+
+            drop(ctx);
+            drop(mainloop);
+        });
+    }
+
+    #[test]
+    fn connect_timeout_retries_and_processes_commands_while_stalled() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let sock_path =
+            std::env::temp_dir().join(format!("way-edges-pa-timeout-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind stall listener");
+        listener.set_nonblocking(true).unwrap();
+
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accept_count_bg = Arc::clone(&accept_count);
+        let stop_server_bg = Arc::clone(&stop_server);
+        let server_thread = std::thread::spawn(move || {
+            let mut held_streams = Vec::new();
+            while !stop_server_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accept_count_bg.fetch_add(1, Ordering::SeqCst);
+                        // Hold connection open without speaking PulseAudio protocol so
+                        // Context stays stuck in Connecting/Authorizing until timeout.
+                        held_streams.push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let backend_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::LocalRuntime::new().unwrap();
+            handle_tx.send(rt.handle().clone()).unwrap();
+            rt.block_on(async {
+                let _ = done_rx.await;
+            });
+        });
+
+        let handle = handle_rx.recv().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<PaCommand>();
+        let (verif_tx, verif_rx) = std::sync::mpsc::channel();
+
+        let server_uri = format!("unix:{}", sock_path.display());
+        let policy = ReconnectPolicy {
+            initial_delay: Duration::from_millis(30),
+            max_delay: Duration::from_millis(60),
+            connect_timeout: Duration::from_millis(80),
+        };
+        handle.spawn(async move {
+            tokio::task::spawn_local(async move {
+                let pa = Rc::new(RefCell::new(PA::new()));
+                run_pulseaudio_actor_with_config(cmd_rx, Rc::clone(&pa), Some(server_uri), policy)
+                    .await;
+                verif_tx
+                    .send((pa.borrow().cbs.len(), Rc::strong_count(&pa)))
+                    .unwrap();
+            });
+        });
+
+        // Register/unregister and send control commands while stalled in Connecting.
+        for id in 0..10 {
+            let (tx, _rx) = channel::channel();
+            cmd_tx
+                .send(PaCommand::Register {
+                    id,
+                    cb: tx,
+                    device: PulseAudioDevice::DefaultSink,
+                })
+                .unwrap();
+            cmd_tx
+                .send(PaCommand::SetVol {
+                    device: PulseAudioDevice::DefaultSink,
+                    vol: 0.4,
+                })
+                .unwrap();
+            cmd_tx.send(PaCommand::Unregister { id }).unwrap();
+        }
+
+        // Wait (with bounded timeout) for at least 2 connection attempts, proving timeout retried.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while accept_count.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for connect timeout retry; accepts={}",
+                accept_count.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(cmd_tx);
+        let (remaining_cbs, strong_count) = verif_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(remaining_cbs, 0);
+        assert_eq!(strong_count, 1);
+
+        stop_server.store(true, Ordering::Relaxed);
+        server_thread.join().unwrap();
+        done_tx.send(()).unwrap();
+        backend_thread.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    #[ignore = "requires pipewire, pipewire-pulse, and pactl"]
+    fn isolated_pipewire_pending_tick_failed_context_recovers() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::path::PathBuf;
+        use std::process::{Child, Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn wait_for_pactl(socket_uri: &str, runtime_dir: &std::path::Path) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let ok = Command::new("pactl")
+                    .arg("info")
+                    .env("XDG_RUNTIME_DIR", runtime_dir)
+                    .env("PULSE_SERVER", socket_uri)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("isolated pipewire-pulse did not become ready in time");
+        }
+
+        fn run_pactl(socket_uri: &str, runtime_dir: &std::path::Path, args: &[&str]) {
+            let status = Command::new("pactl")
+                .args(args)
+                .env("XDG_RUNTIME_DIR", runtime_dir)
+                .env("PULSE_SERVER", socket_uri)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("failed to execute pactl");
+            assert!(status.success(), "pactl {args:?} failed");
+        }
+
+        fn wait_for_vinfo(
+            rx: &channel::Channel<VInfo>,
+            timeout: Duration,
+            pred: impl Fn(VInfo) -> bool,
+        ) -> VInfo {
+            let deadline = Instant::now() + timeout;
+            let mut last = None;
+            while Instant::now() < deadline {
+                while let Ok(info) = rx.try_recv() {
+                    last = Some(info);
+                    if pred(info) {
+                        return info;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("timed out waiting for expected VInfo; last seen: {last:?}");
+        }
+
+        let runtime_dir =
+            std::env::temp_dir().join(format!("way-edges-pa-relay-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+        std::fs::create_dir_all(runtime_dir.join("pulse")).unwrap();
+        let _dir_guard = TempDirGuard(runtime_dir.clone());
+
+        let _pw_guard = ChildGuard(Some(
+            Command::new("pipewire")
+                .args(["-c", "/usr/share/pipewire/pipewire.conf"])
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("PIPEWIRE_RUNTIME_DIR", &runtime_dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn pipewire"),
+        ));
+        std::thread::sleep(Duration::from_millis(300));
+        let _pwp_guard = ChildGuard(Some(
+            Command::new("pipewire-pulse")
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("PIPEWIRE_RUNTIME_DIR", &runtime_dir)
+                .env("PULSE_RUNTIME_PATH", runtime_dir.join("pulse"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn pipewire-pulse"),
+        ));
+
+        let real_sock = runtime_dir.join("pulse/native");
+        let real_uri = format!("unix:{}", real_sock.display());
+        wait_for_pactl(&real_uri, &runtime_dir);
+        run_pactl(
+            &real_uri,
+            &runtime_dir,
+            &["load-module", "module-null-sink", "sink_name=relay_sink"],
+        );
+        run_pactl(
+            &real_uri,
+            &runtime_dir,
+            &["set-sink-volume", "relay_sink", "35%"],
+        );
+
+        // Start controllable Unix socket relay in front of real pipewire-pulse socket.
+        let relay_sock = runtime_dir.join("relay.sock");
+        let relay_uri = format!("unix:{}", relay_sock.display());
+        let relay_listener = UnixListener::bind(&relay_sock).expect("bind relay");
+        relay_listener.set_nonblocking(true).unwrap();
+
+        let relay_enabled = Arc::new(AtomicBool::new(true));
+        let relay_cut = Arc::new(AtomicBool::new(false));
+        let relay_stop = Arc::new(AtomicBool::new(false));
+
+        let enabled_bg = Arc::clone(&relay_enabled);
+        let cut_bg = Arc::clone(&relay_cut);
+        let stop_bg = Arc::clone(&relay_stop);
+        let target_sock = real_sock.clone();
+        let relay_thread = std::thread::spawn(move || {
+            let mut active_workers = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                if !enabled_bg.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                match relay_listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(server) = UnixStream::connect(&target_sock) else {
+                            continue;
+                        };
+                        let _ = client.set_read_timeout(Some(Duration::from_millis(15)));
+                        let _ = server.set_read_timeout(Some(Duration::from_millis(15)));
+                        let mut c_read = client.try_clone().unwrap();
+                        let mut s_write = server.try_clone().unwrap();
+                        let mut s_read = server;
+                        let mut c_write = client;
+
+                        let cut1 = Arc::clone(&cut_bg);
+                        let stop1 = Arc::clone(&stop_bg);
+                        active_workers.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while !stop1.load(Ordering::Relaxed) && !cut1.load(Ordering::SeqCst) {
+                                match c_read.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if s_write.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = c_read.shutdown(std::net::Shutdown::Both);
+                            let _ = s_write.shutdown(std::net::Shutdown::Both);
+                        }));
+
+                        let cut2 = Arc::clone(&cut_bg);
+                        let stop2 = Arc::clone(&stop_bg);
+                        active_workers.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while !stop2.load(Ordering::Relaxed) && !cut2.load(Ordering::SeqCst) {
+                                match s_read.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if c_write.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = s_read.shutdown(std::net::Shutdown::Both);
+                            let _ = c_write.shutdown(std::net::Shutdown::Both);
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in active_workers {
+                let _ = w.join();
+            }
+        });
+
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let backend_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::LocalRuntime::new().unwrap();
+            handle_tx.send(rt.handle().clone()).unwrap();
+            rt.block_on(async {
+                let _ = done_rx.await;
+            });
+        });
+
+        let handle = handle_rx.recv().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<PaCommand>();
+        let (verif_tx, verif_rx) = std::sync::mpsc::channel();
+
+        let policy = ReconnectPolicy {
+            initial_delay: Duration::from_millis(80),
+            max_delay: Duration::from_millis(400),
+            connect_timeout: Duration::from_secs(3),
+        };
+        let relay_uri_actor = relay_uri.clone();
+        handle.spawn(async move {
+            tokio::task::spawn_local(async move {
+                let pa = Rc::new(RefCell::new(PA::new()));
+                run_pulseaudio_actor_with_config(
+                    cmd_rx,
+                    Rc::clone(&pa),
+                    Some(relay_uri_actor),
+                    policy,
+                )
+                .await;
+                verif_tx
+                    .send((pa.borrow().cbs.len(), Rc::strong_count(&pa)))
+                    .unwrap();
+            });
+        });
+
+        let (widget_tx, widget_rx) = channel::channel();
+        cmd_tx
+            .send(PaCommand::Register {
+                id: 1,
+                cb: widget_tx,
+                device: PulseAudioDevice::NamedSink("relay_sink".to_string()),
+            })
+            .unwrap();
+
+        wait_for_vinfo(&widget_rx, Duration::from_secs(5), |v| {
+            (v.vol - 0.35).abs() < 0.03
+        });
+
+        // Phase A: cut relay and immediately send rapid SetVol/SetMute commands
+        // (reproduces Pending + Failed deferred-write crash on broken code).
+        relay_enabled.store(false, Ordering::SeqCst);
+        relay_cut.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(40));
+
+        for vol in [0.5, 0.6, 0.7] {
+            cmd_tx
+                .send(PaCommand::SetVol {
+                    device: PulseAudioDevice::NamedSink("relay_sink".to_string()),
+                    vol,
+                })
+                .unwrap();
+        }
+        cmd_tx
+            .send(PaCommand::SetMute {
+                device: PulseAudioDevice::NamedSink("relay_sink".to_string()),
+                mute: true,
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Re-enable relay and verify actor recovers cleanly and accepts control commands again.
+        relay_cut.store(false, Ordering::SeqCst);
+        relay_enabled.store(true, Ordering::SeqCst);
+
+        run_pactl(
+            &real_uri,
+            &runtime_dir,
+            &["set-sink-volume", "relay_sink", "60%"],
+        );
+        wait_for_vinfo(&widget_rx, Duration::from_secs(5), |v| {
+            (v.vol - 0.60).abs() < 0.03
+        });
+
+        // Phase B: cut relay WITHOUT sending any control commands, verify automatic reconnect.
+        relay_enabled.store(false, Ordering::SeqCst);
+        relay_cut.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
+        relay_cut.store(false, Ordering::SeqCst);
+        relay_enabled.store(true, Ordering::SeqCst);
+
+        run_pactl(
+            &real_uri,
+            &runtime_dir,
+            &["set-sink-volume", "relay_sink", "80%"],
+        );
+        wait_for_vinfo(&widget_rx, Duration::from_secs(5), |v| {
+            (v.vol - 0.80).abs() < 0.03
+        });
+
+        // Verify control command works after reconnect.
+        cmd_tx
+            .send(PaCommand::SetMute {
+                device: PulseAudioDevice::NamedSink("relay_sink".to_string()),
+                mute: true,
+            })
+            .unwrap();
+        wait_for_vinfo(&widget_rx, Duration::from_secs(5), |v| v.is_muted);
+
+        drop(cmd_tx);
+        let (remaining_cbs, strong_count) = verif_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(remaining_cbs, 1);
+        assert_eq!(strong_count, 1);
+
+        relay_stop.store(true, Ordering::Relaxed);
+        relay_cut.store(true, Ordering::SeqCst);
+        relay_thread.join().unwrap();
+        done_tx.send(()).unwrap();
+        backend_thread.join().unwrap();
     }
 }
