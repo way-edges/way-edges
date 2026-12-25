@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::runtime::get_backend_runtime_handle;
 
-use super::{change, PaCommand, PA};
+use super::{PaCommand, PulseAudioDevice, ResolvedDevice, VInfo, PA};
 
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
@@ -45,7 +45,7 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    pub(super) fn next_delay(&self, current: Duration) -> Duration {
+    fn next_delay(&self, current: Duration) -> Duration {
         current.saturating_mul(2).min(self.max_delay)
     }
 
@@ -95,11 +95,11 @@ pub(super) fn evaluate_tick(
     }
 }
 
-pub(super) fn is_context_ready(ctx: &Rc<RefCell<Context>>) -> bool {
+fn is_context_ready(ctx: &Rc<RefCell<Context>>) -> bool {
     ctx.borrow().get_state() == State::Ready
 }
 
-pub(super) fn ready_introspector(ctx: &Rc<RefCell<Context>>) -> Option<Introspector> {
+fn ready_introspector(ctx: &Rc<RefCell<Context>>) -> Option<Introspector> {
     let ctx_ref = ctx.borrow();
     if ctx_ref.get_state() == State::Ready {
         Some(ctx_ref.introspect())
@@ -112,27 +112,74 @@ fn get_avg_volume(cv: ChannelVolumes) -> f64 {
     cv.avg().0 as f64 / Volume::NORMAL.0 as f64
 }
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
-pub enum PulseAudioDevice {
-    DefaultSink,
-    DefaultSource,
-    NamedSink(String),
-    NamedSource(String),
+fn calculate_volume(channel_volumes: &mut ChannelVolumes, vol_percentage: f64) {
+    let cv_len = channel_volumes.len();
+    let v = Volume((vol_percentage * (Volume::NORMAL.0 as f64)) as u32);
+    channel_volumes.set(cv_len, v);
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct VInfo {
-    pub vol: f64,
-    pub is_muted: bool,
-}
-
-pub(super) fn drain_list<'a, T: 'a>(ls: ListResult<&'a T>) -> Option<&'a T> {
+fn drain_list<'a, T: 'a>(ls: ListResult<&'a T>) -> Option<&'a T> {
     match ls {
-        pulse::callbacks::ListResult::Item(res) => Some(res),
-        pulse::callbacks::ListResult::End => None,
-        pulse::callbacks::ListResult::Error => {
+        ListResult::Item(res) => Some(res),
+        ListResult::End => None,
+        ListResult::Error => {
             log::error!("Error getting list result info");
             None
+        }
+    }
+}
+
+fn change_sink_vol(ctx: &Rc<RefCell<Context>>, name: &str, vol_percentage: f64) {
+    let Some(ins) = ready_introspector(ctx) else {
+        return;
+    };
+    let ctx_weak = Rc::downgrade(ctx);
+    ins.get_sink_info_by_name(name, move |list| {
+        if let Some(sink_info) = drain_list(list) {
+            let index = sink_info.index;
+            let mut channel_volumes = sink_info.volume;
+            calculate_volume(&mut channel_volumes, vol_percentage);
+            if let Some(mut ins) = ctx_weak.upgrade().and_then(|c| ready_introspector(&c)) {
+                ins.set_sink_volume_by_index(index, &channel_volumes, None);
+            }
+        }
+    });
+}
+
+fn change_source_vol(ctx: &Rc<RefCell<Context>>, name: &str, vol_percentage: f64) {
+    let Some(ins) = ready_introspector(ctx) else {
+        return;
+    };
+    let ctx_weak = Rc::downgrade(ctx);
+    ins.get_source_info_by_name(name, move |list| {
+        if let Some(source_info) = drain_list(list) {
+            let index = source_info.index;
+            let mut channel_volumes = source_info.volume;
+            calculate_volume(&mut channel_volumes, vol_percentage);
+            if let Some(mut ins) = ctx_weak.upgrade().and_then(|c| ready_introspector(&c)) {
+                ins.set_source_volume_by_index(index, &channel_volumes, None);
+            }
+        }
+    });
+}
+
+fn apply_vol(ctx: &Rc<RefCell<Context>>, target: ResolvedDevice, vol: f64) {
+    match target {
+        ResolvedDevice::Sink(name) => change_sink_vol(ctx, &name, vol),
+        ResolvedDevice::Source(name) => change_source_vol(ctx, &name, vol),
+    }
+}
+
+fn apply_mute(ctx: &Rc<RefCell<Context>>, target: ResolvedDevice, mute: bool) {
+    let Some(mut ins) = ready_introspector(ctx) else {
+        return;
+    };
+    match target {
+        ResolvedDevice::Sink(name) => {
+            ins.set_sink_mute_by_name(&name, mute, None);
+        }
+        ResolvedDevice::Source(name) => {
+            ins.set_source_mute_by_name(&name, mute, None);
         }
     }
 }
@@ -312,7 +359,7 @@ pub(super) fn handle_command(
             };
             let target = pa.borrow().resolve_device(device);
             if let Some(target) = target {
-                change::apply_vol(ctx, target, vol);
+                apply_vol(ctx, target, vol);
             }
         }
         PaCommand::SetMute { device, mute } => {
@@ -322,7 +369,7 @@ pub(super) fn handle_command(
             };
             let target = pa.borrow().resolve_device(device);
             if let Some(target) = target {
-                change::apply_mute(ctx, target, mute);
+                apply_mute(ctx, target, mute);
             }
         }
     }
