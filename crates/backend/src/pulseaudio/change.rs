@@ -52,7 +52,7 @@ fn change_source_vol(ctx: &Context, name: &str, vol_percentage: f64) {
     });
 }
 
-pub fn set_vol(os: PulseAudioDevice, v: f64, debounce_ctx: std::sync::Weak<()>) {
+pub fn set_vol(os: std::sync::Arc<PulseAudioDevice>, v: f64, debounce_ctx: std::sync::Weak<()>) {
     get_backend_runtime_handle().spawn(async move {
         // debounce 1ms
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -60,7 +60,7 @@ pub fn set_vol(os: PulseAudioDevice, v: f64, debounce_ctx: std::sync::Weak<()>) 
         if debounce_ctx.upgrade().is_none() {
             return;
         }
-        pa::with_context(|ctx| match os {
+        pa::with_context(|ctx| match os.as_ref() {
             PulseAudioDevice::DefaultSink => {
                 if let Some(name) = get_default_sink() {
                     change_sink_vol(ctx, name, v);
@@ -72,20 +72,20 @@ pub fn set_vol(os: PulseAudioDevice, v: f64, debounce_ctx: std::sync::Weak<()>) 
                 };
             }
             PulseAudioDevice::NamedSink(name) => {
-                change_sink_vol(ctx, &name, v);
+                change_sink_vol(ctx, name, v);
             }
             PulseAudioDevice::NamedSource(name) => {
-                change_source_vol(ctx, &name, v);
+                change_source_vol(ctx, name, v);
             }
         })
     });
 }
 
-pub fn set_mute(os: PulseAudioDevice, mute: bool) {
+pub fn set_mute(os: std::sync::Arc<PulseAudioDevice>, mute: bool) {
     get_backend_runtime_handle().spawn_blocking(move || {
         pa::with_context(move |ctx| {
             let mut ins = ctx.introspect();
-            match os {
+            match os.as_ref() {
                 PulseAudioDevice::DefaultSink => {
                     if let Some(name) = get_default_sink() {
                         ins.set_sink_mute_by_name(name, mute, None);
@@ -97,10 +97,10 @@ pub fn set_mute(os: PulseAudioDevice, mute: bool) {
                     };
                 }
                 PulseAudioDevice::NamedSink(name) => {
-                    ins.set_sink_mute_by_name(&name, mute, None);
+                    ins.set_sink_mute_by_name(name, mute, None);
                 }
                 PulseAudioDevice::NamedSource(name) => {
-                    ins.set_source_mute_by_name(&name, mute, None);
+                    ins.set_source_mute_by_name(name, mute, None);
                 }
             }
         })

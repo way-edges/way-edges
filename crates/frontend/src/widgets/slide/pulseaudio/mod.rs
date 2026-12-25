@@ -51,7 +51,7 @@ impl Progress {
 pub struct PulseAudioContext {
     #[allow(dead_code)]
     backend_id: i32,
-    device: PulseAudioDevice,
+    device: Arc<PulseAudioDevice>,
     debounce_ctx: Option<Arc<()>>,
 
     non_mute_color: Color,
@@ -142,7 +142,7 @@ fn common(
     let edge = builder.common_config.edge;
     PulseAudioContext {
         backend_id,
-        device,
+        device: Arc::new(device),
         non_mute_color,
         mute_color,
         non_mute_text_color,
