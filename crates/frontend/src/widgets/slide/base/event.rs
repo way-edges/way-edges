@@ -92,9 +92,6 @@ impl<T: ProgressData> ProgressState<T> {
     pub fn data(&mut self) -> &mut T {
         &mut self.progress
     }
-    pub fn cancel_drag(&mut self) {
-        self.left_pressing = false;
-    }
     pub fn if_change_progress(
         &mut self,
         event: MouseEvent,
@@ -109,7 +106,7 @@ impl<T: ProgressData> ProgressState<T> {
                 }
             }
             MouseEvent::Release(pos, key) => {
-                if key == BTN_LEFT && self.left_pressing {
+                if key == BTN_LEFT {
                     self.left_pressing = false;
                     p = Some(self.calculate(pos));
                 }

@@ -1,6 +1,6 @@
 use cairo::ImageSurface;
 use cosmic_text::Color;
-use smithay_client_toolkit::seat::pointer::BTN_RIGHT;
+use smithay_client_toolkit::seat::pointer::{BTN_LEFT, BTN_RIGHT};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -52,63 +52,53 @@ impl Progress {
 struct ActiveTarget {
     device: Option<DeviceInfo>,
     debounce_ctx: Option<Arc<()>>,
-    drag_cancelled: bool,
+    pressed: Option<u32>,
+}
+
+impl ActiveTarget {
+    // A press belongs to the device that was active when it began.
+    fn device_for_event(&mut self, event: &MouseEvent) -> Option<&str> {
+        let device = self.device.as_ref()?;
+        match *event {
+            MouseEvent::Press(_, button) => self.pressed = Some(button),
+            MouseEvent::Release(_, button) if self.pressed.take() != Some(button) => return None,
+            MouseEvent::Motion(_) if self.pressed != Some(BTN_LEFT) => return None,
+            _ => {}
+        }
+        Some(&device.name)
+    }
 }
 
 fn apply_audio_event(
     vinfo: &Cell<VInfo>,
     mute_animation: &ToggleAnimationRc,
-    target: &RefCell<ActiveTarget>,
+    target: &mut ActiveTarget,
     event: AudioEvent,
 ) {
-    let apply_volume = |volume: VInfo| {
-        if vinfo.get().is_muted != volume.is_muted {
-            mute_animation
-                .borrow_mut()
-                .set_direction(volume.is_muted.into());
-        }
-        vinfo.set(volume);
-    };
-
-    match event {
+    let volume = match event {
         AudioEvent::DeviceChanged { device, volume } => {
-            {
-                let mut target_mut = target.borrow_mut();
-                if target_mut.device.as_ref().map(|d| d.name.as_str()) != Some(device.name.as_str())
-                {
-                    target_mut.debounce_ctx = None;
-                    target_mut.drag_cancelled = true;
-                }
-                target_mut.device = Some(device);
+            if target.device.as_ref().map(|d| &d.name) != Some(&device.name) {
+                target.pressed = None;
+                target.debounce_ctx = None;
             }
-            apply_volume(volume);
+            target.device = Some(device);
+            volume
         }
-        AudioEvent::VolumeChanged(volume) => apply_volume(volume),
+        AudioEvent::VolumeChanged(volume) => volume,
         AudioEvent::Unavailable => {
-            {
-                let mut target_mut = target.borrow_mut();
-                target_mut.device = None;
-                target_mut.debounce_ctx = None;
-                target_mut.drag_cancelled = true;
-            }
+            *target = ActiveTarget::default();
             vinfo.set(VInfo::default());
             mute_animation
                 .borrow_mut()
                 .finish_at(ToggleDirection::Backward);
+            return;
         }
+    };
+    if vinfo.replace(volume).is_muted != volume.is_muted {
+        mute_animation
+            .borrow_mut()
+            .set_direction(volume.is_muted.into());
     }
-}
-
-fn sync_target_for_mouse<T: ProgressData>(
-    target: &RefCell<ActiveTarget>,
-    progress_state: &mut ProgressState<T>,
-) -> bool {
-    let mut target = target.borrow_mut();
-    let has_device = target.device.is_some();
-    if std::mem::take(&mut target.drag_cancelled) || !has_device {
-        progress_state.cancel_drag();
-    }
-    has_device
 }
 
 #[derive(Debug)]
@@ -152,34 +142,27 @@ impl WidgetContext for PulseAudioContext {
     }
 
     fn on_mouse_event(&mut self, _: &MouseStateData, event: MouseEvent) -> bool {
-        if !sync_target_for_mouse(&self.target, &mut self.progress_state) {
+        let mut target = self.target.borrow_mut();
+        let Some(name) = target.device_for_event(&event) else {
             return false;
-        }
-
+        };
         if let MouseEvent::Release(_, BTN_RIGHT) = event {
-            if let Some(name) = self.target.borrow().device.as_ref().map(|d| d.name.clone()) {
-                set_mute(self.kind, name, !self.progress_state.data().is_muted());
-            }
+            set_mute(
+                self.kind,
+                name.to_owned(),
+                !self.progress_state.data().is_muted(),
+            );
             return false;
         }
 
-        if let Some(p) = self
-            .progress_state
-            .if_change_progress(event, !self.only_redraw_on_internal_update)
-        {
-            let mut target = self.target.borrow_mut();
-            let Some(name) = target.device.as_ref().map(|d| d.name.clone()) else {
-                return false;
-            };
-            let ctx = Arc::new(());
-            let weak = Arc::downgrade(&ctx);
-            target.debounce_ctx = Some(ctx);
-            drop(target);
-            set_vol(self.kind, name, p, weak);
-            !self.only_redraw_on_internal_update
-        } else {
-            false
-        }
+        let redraw = !self.only_redraw_on_internal_update;
+        let Some(volume) = self.progress_state.if_change_progress(event, redraw) else {
+            return false;
+        };
+        let name = name.to_owned();
+        let debounce = target.debounce_ctx.insert(Arc::new(()));
+        set_vol(self.kind, name, volume, Arc::downgrade(debounce));
+        redraw
     }
 }
 
@@ -210,7 +193,7 @@ fn common(
         ) else {
             return;
         };
-        apply_audio_event(&vinfo, &mute_animation, &target, event);
+        apply_audio_event(&vinfo, &mute_animation, &mut target.borrow_mut(), event);
     });
     let backend_id =
         match backend::pulseaudio::register_callback(redraw_signal, kind, device_name.clone()) {
@@ -268,7 +251,7 @@ mod tests {
     use super::*;
     use crate::animation::AnimationList;
     use config::def::shared::{CommonSize, Curve, NumOrRelative};
-    use smithay_client_toolkit::{seat::pointer::BTN_LEFT, shell::wlr_layer::Anchor};
+    use smithay_client_toolkit::shell::wlr_layer::Anchor;
 
     fn test_progress(vinfo: Rc<Cell<VInfo>>) -> ProgressState<Progress> {
         let color = Color::rgba(0, 0, 0, 255);
@@ -292,124 +275,79 @@ mod tests {
         setup_event(Anchor::TOP, &conf, vinfo.into())
     }
 
-    fn dev(name: &str) -> DeviceInfo {
-        DeviceInfo {
-            name: name.into(),
-            label: name.into(),
+    fn device(name: &str, vol: f64, is_muted: bool) -> AudioEvent {
+        AudioEvent::DeviceChanged {
+            device: DeviceInfo {
+                name: name.into(),
+                label: name.into(),
+            },
+            volume: VInfo { vol, is_muted },
         }
-    }
-
-    fn step_mouse(
-        target: &RefCell<ActiveTarget>,
-        progress: &mut ProgressState<Progress>,
-        event: MouseEvent,
-    ) -> Option<f64> {
-        sync_target_for_mouse(target, progress)
-            .then(|| progress.if_change_progress(event, true))
-            .flatten()
     }
 
     #[test]
     fn drag_cancelled_across_unavailable_and_device_switch() {
         let vinfo = Rc::new(Cell::new(VInfo::default()));
-        let mut anims = AnimationList::new();
-        let mute_anim = anims.new_transition(200, Curve::Linear);
-        let target = RefCell::new(ActiveTarget::default());
+        let mute_anim = AnimationList::new().new_transition(200, Curve::Linear);
+        let mut target = ActiveTarget::default();
         let mut progress = test_progress(Rc::clone(&vinfo));
+        let mut mouse = |target: &mut ActiveTarget, event| {
+            target.device_for_event(&event)?;
+            progress.if_change_progress(event, true)
+        };
+        let update =
+            |target: &mut ActiveTarget, event| apply_audio_event(&vinfo, &mute_anim, target, event);
+        let press = MouseEvent::Press((30.0, 0.0), BTN_LEFT);
+        let motion = MouseEvent::Motion((60.0, 0.0));
+        let release = MouseEvent::Release((70.0, 0.0), BTN_LEFT);
 
-        // 1) Press A -> Unavailable -> Release -> B -> hover Motion must not modify B.
-        apply_audio_event(
-            &vinfo,
-            &mute_anim,
-            &target,
-            AudioEvent::DeviceChanged {
-                device: dev("a"),
-                volume: VInfo {
-                    vol: 0.5,
-                    is_muted: true,
-                },
-            },
-        );
-        assert_eq!(
-            step_mouse(
-                &target,
-                &mut progress,
-                MouseEvent::Press((30.0, 0.0), BTN_LEFT)
-            ),
-            Some(0.3)
-        );
-
-        apply_audio_event(&vinfo, &mute_anim, &target, AudioEvent::Unavailable);
+        update(&mut target, device("a", 0.5, true));
+        assert_eq!(mouse(&mut target, press.clone()), Some(0.3));
+        update(&mut target, AudioEvent::Unavailable);
         assert_eq!(vinfo.get(), VInfo::default());
         assert_eq!(mute_anim.borrow().progress(), 0.0);
-        assert_eq!(
-            step_mouse(
-                &target,
-                &mut progress,
-                MouseEvent::Release((30.0, 0.0), BTN_LEFT)
-            ),
-            None
-        );
+        assert_eq!(mouse(&mut target, release.clone()), None);
 
-        apply_audio_event(
-            &vinfo,
-            &mute_anim,
-            &target,
-            AudioEvent::DeviceChanged {
-                device: dev("b"),
-                volume: VInfo {
-                    vol: 0.4,
-                    is_muted: false,
-                },
-            },
-        );
-        assert_eq!(
-            step_mouse(&target, &mut progress, MouseEvent::Motion((95.0, 0.0))),
-            None
-        );
+        update(&mut target, device("b", 0.4, false));
+        assert_eq!(mouse(&mut target, motion.clone()), None);
         assert_eq!(vinfo.get().vol, 0.4);
-
-        // 2) Press B -> switch to C -> Motion & Release must not modify C; fresh Press works.
-        assert_eq!(
-            step_mouse(
-                &target,
-                &mut progress,
-                MouseEvent::Press((20.0, 0.0), BTN_LEFT)
-            ),
-            Some(0.2)
-        );
-        apply_audio_event(
-            &vinfo,
-            &mute_anim,
-            &target,
-            AudioEvent::DeviceChanged {
-                device: dev("c"),
-                volume: VInfo {
-                    vol: 0.8,
-                    is_muted: false,
-                },
-            },
-        );
-        assert_eq!(
-            step_mouse(&target, &mut progress, MouseEvent::Motion((60.0, 0.0))),
-            None
-        );
-        assert_eq!(
-            step_mouse(
-                &target,
-                &mut progress,
-                MouseEvent::Release((60.0, 0.0), BTN_LEFT)
-            ),
-            None
-        );
+        assert_eq!(mouse(&mut target, press.clone()), Some(0.3));
+        update(&mut target, device("c", 0.8, false));
+        assert_eq!(mouse(&mut target, motion.clone()), None);
+        assert_eq!(mouse(&mut target, release.clone()), None);
         assert_eq!(vinfo.get().vol, 0.8);
-        assert_eq!(
-            step_mouse(
-                &target,
-                &mut progress,
-                MouseEvent::Press((70.0, 0.0), BTN_LEFT)
-            ),
-            Some(0.7)
-        );
+
+        assert_eq!(mouse(&mut target, press), Some(0.3));
+        update(&mut target, device("c", 0.3, true));
+        assert_eq!(mouse(&mut target, motion), Some(0.6));
+        assert_eq!(mouse(&mut target, release), Some(0.7));
+    }
+
+    #[test]
+    fn right_release_requires_a_press_on_the_current_device() {
+        let vinfo = Cell::new(VInfo::default());
+        let anim = AnimationList::new().new_transition(200, Curve::Linear);
+        let mut target = ActiveTarget::default();
+        let update =
+            |target: &mut ActiveTarget, event| apply_audio_event(&vinfo, &anim, target, event);
+        let press = MouseEvent::Press((0., 0.), BTN_RIGHT);
+        let release = MouseEvent::Release((0., 0.), BTN_RIGHT);
+
+        assert_eq!(target.device_for_event(&press), None);
+        update(&mut target, device("a", 0.5, false));
+        assert_eq!(target.device_for_event(&release), None);
+
+        target.device_for_event(&press);
+        update(&mut target, device("b", 0.5, false));
+        assert_eq!(target.device_for_event(&release), None);
+
+        target.device_for_event(&press);
+        update(&mut target, AudioEvent::Unavailable);
+        update(&mut target, device("b", 0.5, false));
+        assert_eq!(target.device_for_event(&release), None);
+
+        target.device_for_event(&press);
+        assert_eq!(target.device_for_event(&release), Some("b"));
+        assert_eq!(target.device_for_event(&release), None);
     }
 }
