@@ -8,6 +8,7 @@ use libpulse_binding::{
         subscribe::{Facility, InterestMaskSet, Operation},
         Context, FlagSet,
     },
+    proplist::Proplist,
     volume::{ChannelVolumes, Volume},
 };
 
@@ -15,11 +16,28 @@ fn get_avg_volume(cv: ChannelVolumes) -> f64 {
     cv.avg().0 as f64 / Volume::NORMAL.0 as f64
 }
 
+fn resolve_device_label(proplist: &Proplist, description: Option<&str>, name: &str) -> String {
+    proplist
+        .get_str("node.nick")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            proplist
+                .get_str("device.nick")
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            description
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| name.to_string())
+}
+
 fn set_default_sink(s: String) {
-    get_pa().default_sink.replace(s);
+    get_pa().set_default_sink(s);
 }
 fn set_default_source(s: String) {
-    get_pa().default_source.replace(s);
+    get_pa().set_default_source(s);
 }
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone)]
@@ -30,10 +48,24 @@ pub enum PulseAudioDevice {
     NamedSource(String),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VInfo {
     pub vol: f64,
     pub is_muted: bool,
+    pub device_name: String,
+    pub device_label: String,
+    pub device_index: Option<usize>,
+    pub device_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct DeviceRecord {
+    pub index: u32,
+    pub name: String,
+    pub label: String,
+    pub vol: f64,
+    pub is_muted: bool,
+    pub is_monitor: bool,
 }
 
 static CONTEXT: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
@@ -62,38 +94,44 @@ use crate::runtime::get_backend_runtime;
 
 use super::get_pa;
 
-fn signal_callback_group(msg: PulseAudioDevice, vinfo: VInfo) {
-    // NOTE: WE USE LIBPULSE WITH GLIB BINDING
-    // SO NO NEED TO WORRY ABOUT SEND OR SYNC
-    get_pa().call(msg, vinfo);
-}
-
 pub fn sink_cb(list_result: ListResult<&SinkInfo>) {
     if let Some(sink_info) = drain_list(list_result) {
+        let Some(name) = sink_info.name.as_deref() else {
+            return;
+        };
         let avg = get_avg_volume(sink_info.volume);
-        let desc = sink_info.name.clone().unwrap().to_string();
-        signal_callback_group(
-            PulseAudioDevice::NamedSink(desc),
-            VInfo {
-                vol: avg,
-                is_muted: sink_info.mute,
-            },
-        )
+        let label =
+            resolve_device_label(&sink_info.proplist, sink_info.description.as_deref(), name);
+        get_pa().upsert_sink(DeviceRecord {
+            index: sink_info.index,
+            name: name.to_string(),
+            label,
+            vol: avg,
+            is_muted: sink_info.mute,
+            is_monitor: false,
+        });
     };
 }
 
 pub fn source_cb(list_result: ListResult<&SourceInfo>) {
     if let Some(source_info) = drain_list(list_result) {
+        let Some(name) = source_info.name.as_deref() else {
+            return;
+        };
         let avg = get_avg_volume(source_info.volume);
-        let desc = source_info.name.clone().unwrap().to_string();
-
-        signal_callback_group(
-            PulseAudioDevice::NamedSource(desc),
-            VInfo {
-                vol: avg,
-                is_muted: source_info.mute,
-            },
+        let label = resolve_device_label(
+            &source_info.proplist,
+            source_info.description.as_deref(),
+            name,
         );
+        get_pa().upsert_source(DeviceRecord {
+            index: source_info.index,
+            name: name.to_string(),
+            label,
+            vol: avg,
+            is_muted: source_info.mute,
+            is_monitor: source_info.monitor_of_sink.is_some(),
+        });
     };
 }
 
@@ -103,6 +141,8 @@ fn server_cb(server_info: &ServerInfo) {
         with_context(|ctx| {
             ctx.introspect().get_sink_info_by_name(name, sink_cb);
         });
+    } else {
+        get_pa().clear_default_sink();
     }
 
     if let Some(name) = &server_info.default_source_name {
@@ -110,15 +150,24 @@ fn server_cb(server_info: &ServerInfo) {
         with_context(|ctx| {
             ctx.introspect().get_source_info_by_name(name, source_cb);
         });
-    };
+    } else {
+        get_pa().clear_default_source();
+    }
 }
 
-pub fn subscribe_cb(facility: Option<Facility>, _: Option<Operation>, index: u32) {
-    let facility = if let Some(facility) = facility {
-        facility
-    } else {
+pub fn subscribe_cb(facility: Option<Facility>, op: Option<Operation>, index: u32) {
+    let Some(facility) = facility else {
         return;
     };
+
+    if op == Some(Operation::Removed) {
+        match facility {
+            Facility::Sink => get_pa().remove_sink_by_index(index),
+            Facility::Source => get_pa().remove_source_by_index(index),
+            _ => {}
+        }
+        return;
+    }
 
     with_context(|ctx| {
         let ins = ctx.introspect();

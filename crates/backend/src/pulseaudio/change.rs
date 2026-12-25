@@ -82,7 +82,7 @@ pub fn set_vol(os: PulseAudioDevice, v: f64, debounce_ctx: std::sync::Weak<()>) 
 }
 
 pub fn set_mute(os: PulseAudioDevice, mute: bool) {
-    get_backend_runtime_handle().spawn_blocking(move || {
+    get_backend_runtime_handle().spawn(async move {
         pa::with_context(move |ctx| {
             let mut ins = ctx.introspect();
             match os {
@@ -104,5 +104,38 @@ pub fn set_mute(os: PulseAudioDevice, mute: bool) {
                 }
             }
         })
+    });
+}
+
+pub fn switch_next_device(os: PulseAudioDevice) {
+    get_backend_runtime_handle().spawn(async move {
+        let pa = get_pa();
+        let (is_source, seq, next_name) = match os {
+            PulseAudioDevice::DefaultSink => {
+                let Some((seq, next)) = pa.advance_sink_target() else {
+                    return;
+                };
+                (false, seq, next)
+            }
+            PulseAudioDevice::DefaultSource => {
+                let Some((seq, next)) = pa.advance_source_target() else {
+                    return;
+                };
+                (true, seq, next)
+            }
+            PulseAudioDevice::NamedSink(_) | PulseAudioDevice::NamedSource(_) => return,
+        };
+
+        pa::with_context(move |ctx| {
+            if is_source {
+                ctx.set_default_source(&next_name, move |ok| {
+                    get_pa().finish_pending_source(seq, ok);
+                });
+            } else {
+                ctx.set_default_sink(&next_name, move |ok| {
+                    get_pa().finish_pending_sink(seq, ok);
+                });
+            }
+        });
     });
 }

@@ -74,6 +74,10 @@ impl AnimationList {
         }
     }
 
+    pub fn add_item(&mut self, item: ToggleAnimationRc) {
+        self.inner.borrow_mut().insert(item);
+    }
+
     pub fn remove_item(&mut self, item: &ToggleAnimationRc) {
         self.inner.borrow_mut().remove(item);
     }
