@@ -162,6 +162,24 @@ impl PA {
         self.store(kind).has_device(name)
     }
 
+    fn retain_and_notify(
+        &mut self,
+        mut event_for: impl FnMut(&Subscription, &DeviceStore) -> Option<AudioEvent>,
+    ) {
+        let sinks = &self.sinks;
+        let sources = &self.sources;
+        self.subscriptions.retain(|_, sub| {
+            let store = match sub.kind {
+                DeviceKind::Sink => sinks,
+                DeviceKind::Source => sources,
+            };
+            match event_for(sub, store) {
+                Some(event) => sub.cb.send(event).is_ok(),
+                None => true,
+            }
+        });
+    }
+
     fn notify_matching(
         &mut self,
         kind: DeviceKind,
@@ -169,8 +187,9 @@ impl PA {
         is_default: bool,
         mut make_event: impl FnMut() -> AudioEvent,
     ) {
-        self.subscriptions.retain(|_, sub| {
-            !sub.matches(kind, device_name, is_default) || sub.cb.send(make_event()).is_ok()
+        self.retain_and_notify(|sub, _| {
+            sub.matches(kind, device_name, is_default)
+                .then(&mut make_event)
         });
     }
 
@@ -250,44 +269,22 @@ impl PA {
     /// Updates the default device name for `kind`.
     /// Returns `true` when `new_default` is `Some` and not yet cached in the store.
     fn set_default(&mut self, kind: DeviceKind, new_default: Option<&str>) -> bool {
-        let (store, subs) = match kind {
-            DeviceKind::Sink => (&mut self.sinks, &mut self.subscriptions),
-            DeviceKind::Source => (&mut self.sources, &mut self.subscriptions),
-        };
+        let store = self.store_mut(kind);
         if store.default.as_deref() == new_default {
             return new_default.is_some_and(|name| !store.has_device(name));
         }
 
         let had_device = store.target_record(None).is_some();
         store.default = new_default.map(str::to_string);
+        let has_new_device = store.target_record(None).is_some();
 
-        if let Some((name, record)) = store.target_record(None) {
-            subs.retain(|_, sub| {
-                if sub.kind == kind && sub.name.is_none() {
-                    sub.cb
-                        .send(AudioEvent::DeviceChanged {
-                            device: DeviceInfo {
-                                name: name.to_string(),
-                                label: record.label.clone(),
-                            },
-                            volume: record.volume,
-                        })
-                        .is_ok()
-                } else {
-                    true
-                }
+        if has_new_device || had_device {
+            self.retain_and_notify(|sub, store| {
+                (sub.kind == kind && sub.name.is_none())
+                    .then(|| store.device_event(None).unwrap_or(AudioEvent::Unavailable))
             });
-            false
-        } else {
-            if had_device {
-                subs.retain(|_, sub| {
-                    sub.kind != kind
-                        || sub.name.is_some()
-                        || sub.cb.send(AudioEvent::Unavailable).is_ok()
-                });
-            }
-            new_default.is_some()
         }
+        new_default.is_some() && !has_new_device
     }
 
     fn remove_device(&mut self, kind: DeviceKind, index: u32) {
@@ -298,18 +295,10 @@ impl PA {
     }
 
     fn on_disconnect(&mut self) {
-        let sinks = &self.sinks;
-        let sources = &self.sources;
-        self.subscriptions.retain(|_, sub| {
-            let store = match sub.kind {
-                DeviceKind::Sink => sinks,
-                DeviceKind::Source => sources,
-            };
-            if store.target_record(sub.name.as_deref()).is_some() {
-                sub.cb.send(AudioEvent::Unavailable).is_ok()
-            } else {
-                true
-            }
+        self.retain_and_notify(|sub, store| {
+            store
+                .target_record(sub.name.as_deref())
+                .map(|_| AudioEvent::Unavailable)
         });
         self.sinks = DeviceStore::default();
         self.sources = DeviceStore::default();
