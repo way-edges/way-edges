@@ -49,7 +49,7 @@ impl Progress {
 
 #[derive(Debug)]
 pub struct PulseAudioContext {
-    backend_id: i32,
+    backend_id: Option<i32>,
     device: PulseAudioDevice,
     debounce_ctx: Option<Arc<()>>,
 
@@ -66,7 +66,9 @@ pub struct PulseAudioContext {
 
 impl Drop for PulseAudioContext {
     fn drop(&mut self) {
-        backend::pulseaudio::unregister_callback(self.backend_id);
+        if let Some(id) = self.backend_id {
+            backend::pulseaudio::unregister_callback(id);
+        }
     }
 }
 impl WidgetContext for PulseAudioContext {
@@ -136,7 +138,13 @@ fn common(
         }
         vinfo_old.set(vinfo);
     });
-    let backend_id = backend::pulseaudio::register_callback(redraw_signal, device.clone()).unwrap();
+    let backend_id = match backend::pulseaudio::register_callback(redraw_signal, device.clone()) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            log::error!("Failed to register PulseAudio callback for {device:?}: {e}");
+            None
+        }
+    };
 
     let edge = builder.common_config.edge;
     PulseAudioContext {

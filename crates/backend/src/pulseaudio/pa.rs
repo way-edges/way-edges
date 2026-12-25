@@ -1,8 +1,10 @@
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
+    time::Duration,
 };
 
+use futures_util::FutureExt;
 use libpulse_binding::{
     self as pulse,
     callbacks::ListResult,
@@ -19,6 +21,30 @@ use tokio::sync::mpsc;
 use crate::runtime::get_backend_runtime_handle;
 
 use super::{change, PaCommand, PA};
+
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReconnectPolicy {
+    pub(super) initial_delay: Duration,
+    pub(super) max_delay: Duration,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            initial_delay: INITIAL_RECONNECT_DELAY,
+            max_delay: MAX_RECONNECT_DELAY,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    pub(super) fn next_delay(&self, current: Duration) -> Duration {
+        current.saturating_mul(2).min(self.max_delay)
+    }
+}
 
 fn get_avg_volume(cv: ChannelVolumes) -> f64 {
     cv.avg().0 as f64 / Volume::NORMAL.0 as f64
@@ -177,7 +203,11 @@ fn with_pulse_audio_connected(ctx: &Rc<RefCell<Context>>, pa: &Rc<RefCell<PA>>) 
     get_initial_data(ctx, pa);
 }
 
-fn handle_command(cmd: PaCommand, pa: &Rc<RefCell<PA>>, ctx: &Rc<RefCell<Context>>, ready: bool) {
+pub(super) fn handle_command(
+    cmd: PaCommand,
+    pa: &Rc<RefCell<PA>>,
+    active_ctx: Option<&Rc<RefCell<Context>>>,
+) {
     match cmd {
         PaCommand::Register { id, cb, device } => {
             pa.borrow_mut().add_cb(id, cb, device);
@@ -186,20 +216,20 @@ fn handle_command(cmd: PaCommand, pa: &Rc<RefCell<PA>>, ctx: &Rc<RefCell<Context
             pa.borrow_mut().remove_cb(id);
         }
         PaCommand::SetVol { device, vol } => {
-            if !ready {
-                log::debug!("PulseAudio context is not ready yet, ignoring set_vol");
+            let Some(ctx) = active_ctx else {
+                log::debug!("PulseAudio context is not ready, ignoring set_vol");
                 return;
-            }
+            };
             let target = pa.borrow().resolve_device(device);
             if let Some(target) = target {
                 change::apply_vol(ctx, target, vol);
             }
         }
         PaCommand::SetMute { device, mute } => {
-            if !ready {
-                log::debug!("PulseAudio context is not ready yet, ignoring set_mute");
+            let Some(ctx) = active_ctx else {
+                log::debug!("PulseAudio context is not ready, ignoring set_mute");
                 return;
-            }
+            };
             let target = pa.borrow().resolve_device(device);
             if let Some(target) = target {
                 change::apply_mute(ctx, target, mute);
@@ -208,53 +238,134 @@ fn handle_command(cmd: PaCommand, pa: &Rc<RefCell<PA>>, ctx: &Rc<RefCell<Context
     }
 }
 
-async fn run_pulseaudio_actor(mut rx: mpsc::UnboundedReceiver<PaCommand>) {
+enum SessionOutcome {
+    ChannelClosed,
+    Disconnected { was_ready: bool },
+}
+
+async fn run_connection_session(
+    server: Option<&str>,
+    rx: &mut mpsc::UnboundedReceiver<PaCommand>,
+    pa: &Rc<RefCell<PA>>,
+) -> SessionOutcome {
     // Declare mainloop before context so context drops while mainloop is still alive.
     let mut mainloop = TokioMain::new();
     let Some(context) = Context::new(&mainloop, "Volume Monitor") else {
         log::error!("Failed to create PulseAudio context");
-        return;
+        return SessionOutcome::Disconnected { was_ready: false };
     };
     let ctx = Rc::new(RefCell::new(context));
-    if let Err(e) = ctx.borrow_mut().connect(None, FlagSet::NOFAIL, None) {
+    let connect_res = ctx.borrow_mut().connect(server, FlagSet::NOFLAGS, None);
+    if let Err(e) = connect_res {
         log::error!("Failed to connect context: {e}");
-        return;
+        drop(ctx);
+        let _ = std::future::poll_fn(|cx| mainloop.tick(cx)).now_or_never();
+        drop(mainloop);
+        return SessionOutcome::Disconnected { was_ready: false };
     }
 
-    let pa = Rc::new(RefCell::new(PA::new()));
     let mut ready = false;
-
-    loop {
+    let outcome = loop {
         tokio::select! {
             tick_res = std::future::poll_fn(|cx| mainloop.tick(cx)) => {
                 if let Some(retval) = tick_res {
                     log::error!("Pulse mainloop exited with retval: {retval:?}");
-                    break;
+                    break SessionOutcome::Disconnected { was_ready: ready };
                 }
                 let state = ctx.borrow().get_state();
                 match state {
                     pulse::context::State::Ready if !ready => {
                         ready = true;
-                        with_pulse_audio_connected(&ctx, &pa);
+                        with_pulse_audio_connected(&ctx, pa);
                     }
                     pulse::context::State::Failed | pulse::context::State::Terminated => {
-                        log::error!("Pulse context {:?}, not continuing", state);
-                        break;
+                        log::error!("Pulse context {:?}, scheduling reconnect", state);
+                        break SessionOutcome::Disconnected { was_ready: ready };
                     }
                     _ => {}
                 }
             }
             cmd = rx.recv() => {
                 match cmd {
-                    Some(cmd) => handle_command(cmd, &pa, &ctx, ready),
-                    None => break,
+                    Some(cmd) => {
+                        let active_ctx = if ready { Some(&ctx) } else { None };
+                        handle_command(cmd, pa, active_ctx);
+                    }
+                    None => break SessionOutcome::ChannelClosed,
+                }
+            }
+        }
+    };
+
+    // Release callback closures and disconnect before dropping Context and TokioMain.
+    {
+        let mut ctx_mut = ctx.borrow_mut();
+        ctx_mut.set_subscribe_callback(None);
+        ctx_mut.disconnect();
+    }
+    debug_assert_eq!(Rc::strong_count(&ctx), 1);
+    drop(ctx);
+    // Sweep dead mainloop items marked by pa_context_unref so destroy callbacks run cleanly.
+    let _ = std::future::poll_fn(|cx| mainloop.tick(cx)).now_or_never();
+    drop(mainloop);
+
+    outcome
+}
+
+/// Wait for `delay` while continuing to handle Register/Unregister and ignoring control commands.
+/// Returns `false` if the command channel has been closed.
+pub(super) async fn wait_for_reconnect(
+    delay: Duration,
+    rx: &mut mpsc::UnboundedReceiver<PaCommand>,
+    pa: &Rc<RefCell<PA>>,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return true,
+            cmd = rx.recv() => match cmd {
+                Some(cmd) => handle_command(cmd, pa, None),
+                None => return false,
+            }
+        }
+    }
+}
+
+pub(super) async fn run_pulseaudio_actor_with_config(
+    mut rx: mpsc::UnboundedReceiver<PaCommand>,
+    pa: Rc<RefCell<PA>>,
+    server: Option<String>,
+    policy: ReconnectPolicy,
+) {
+    let mut backoff = policy.initial_delay;
+
+    loop {
+        match run_connection_session(server.as_deref(), &mut rx, &pa).await {
+            SessionOutcome::ChannelClosed => break,
+            SessionOutcome::Disconnected { was_ready } => {
+                pa.borrow_mut().clear_runtime_state();
+                let delay = if was_ready {
+                    backoff = policy.next_delay(policy.initial_delay);
+                    policy.initial_delay
+                } else {
+                    let current = backoff;
+                    backoff = policy.next_delay(backoff);
+                    current
+                };
+                log::warn!("PulseAudio disconnected, retrying in {delay:?}");
+                if !wait_for_reconnect(delay, &mut rx, &pa).await {
+                    break;
                 }
             }
         }
     }
+}
 
-    ctx.borrow_mut().set_subscribe_callback(None);
-    ctx.borrow_mut().disconnect();
+async fn run_pulseaudio_actor(rx: mpsc::UnboundedReceiver<PaCommand>) {
+    let pa = Rc::new(RefCell::new(PA::new()));
+    run_pulseaudio_actor_with_config(rx, pa, None, ReconnectPolicy::default()).await;
 }
 
 pub(super) fn init_pulseaudio_subscriber(rx: mpsc::UnboundedReceiver<PaCommand>) {
