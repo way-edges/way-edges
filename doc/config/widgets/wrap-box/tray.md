@@ -39,7 +39,7 @@ item "tray" {
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | type                      | const `tray`                                                                                                                           |
 | font-family               | font family                                                                                                                            |
-| grid-align                | 9 positions: top-left, top-center, top-right, center-left, center-center, center-right, bottom-left, bottom-center, bottom-right |
+| grid-align                | 9 positions: top-left, top-center, top-right, center-left, center-center, center-right, bottom-left, bottom-center, bottom-right       |
 | icon-theme                | null will fetch the default icon theme                                                                                                 |
 | icon-size                 | int                                                                                                                                    |
 | tray-gap                  | int                                                                                                                                    |

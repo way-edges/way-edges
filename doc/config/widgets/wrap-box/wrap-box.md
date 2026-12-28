@@ -32,7 +32,7 @@ wrap-box {
 | Name    | Description                                                                                                                            |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | type    | const `wrap-box`                                                                                                                       |
-| align   | 9 positions: top-left, top-center, top-right, center-left, center-center, center-right, bottom-left, bottom-center, bottom-right |
+| align   | 9 positions: top-left, top-center, top-right, center-left, center-center, center-right, bottom-left, bottom-center, bottom-right       |
 | gap     | gap between each widget                                                                                                                |
 | outlook | `window` or `board`                                                                                                                    |
 | items   | _**grid layout**_ widgets with each of their index and config                                                                          |
