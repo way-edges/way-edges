@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges">
 <title>way-edges</title>
-<path fill="#1e1b4b" d="M2 0h12v1h-12z"/>
-<path fill="#1e1b4b" d="M1 1h4v1h-4z"/>
+<path fill="#1e1b4b" d="M0 0h16v1h-16z"/>
+<path fill="#1e1b4b" d="M0 1h5v1h-5z"/>
 <path fill="#1e1433" d="M5 1h6v1h-6z"/>
-<path fill="#1e1b4b" d="M11 1h4v1h-4z"/>
+<path fill="#1e1b4b" d="M11 1h5v1h-5z"/>
 <path fill="#1e1b4b" d="M0 2h2v1h-2z"/>
 <path fill="#fef3c7" d="M2 2h1v1h-1z"/>
 <path fill="#1e1b4b" d="M3 2h1v1h-1z"/>
@@ -89,6 +89,6 @@
 <path fill="#c4b5fd" d="M10 13h1v1h-1z"/>
 <path fill="#1e1433" d="M11 13h1v1h-1z"/>
 <path fill="#fde047" d="M12 13h4v1h-4z"/>
-<path fill="#f59e0b" d="M1 14h14v1h-14z"/>
-<path fill="#f59e0b" d="M2 15h12v1h-12z"/>
+<path fill="#f59e0b" d="M0 14h16v1h-16z"/>
+<path fill="#f59e0b" d="M0 15h16v1h-16z"/>
 </svg>
