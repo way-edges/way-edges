@@ -15,13 +15,13 @@ workspace {
   focus-color "#00000000"
   hover-color "#00000000"
   gap 5
-  invert-directio
+  invert-direction
   output-name "eDP-1" // not specified, it will use the output that this widget is on
   pop-duration 1000 // ms
   workspace-transition-duration 300 // ms
   focused-only // only show animation on the currently focused monitor
   border-radius 5
-  border-width null
+  // border-width 2 // omit to use `thickness/10`
   // preset "hyprland"
   // preset "niri"
   preset "niri" {
@@ -48,7 +48,7 @@ workspace {
 | focused-only                  | only show workspaces on focused monitor: `true` or `false`                 |
 | workspace-animation-curve     | animation curve                                                            |
 | border-radius                 | border radius of the workspace widget                                      |
-| border-width                  | border width of the workspace widget, leave `null` will use `thickness/10` |
+| border-width                  | border width of the workspace widget, omit to use `thickness/10`           |
 | preset                        | `hyprland` or `niri` or `niri` with config                                 |
 
 `focused-only`: On multi-monitor setups, when set to `true`, widgets will only animate on the currently focused monitor. When set to `false`, widgets animate on all monitors. This helps prevent unwanted animations on non-focused monitors when switching workspaces. **Available for both niri and Hyprland.**

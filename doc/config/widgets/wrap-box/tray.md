@@ -3,7 +3,7 @@
 ```kdl
 item "tray" {
   font-family "monospace"
-  grid-align "bottom-center" // 9 positions: center-left, center-right, top-left, top-right, bottom-left, bottom-right, left-top, left-bottom, right-top, right-bottom
+  grid-align "bottom-center" // 9 positions: top-left, top-center, top-right, center-left, center-center, center-right, bottom-left, bottom-center, bottom-right
   icon-theme "breeze" // null will fetch the default icon theme
   icon-size 20
   tray-gap 2
@@ -39,7 +39,7 @@ item "tray" {
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | type                      | const `tray`                                                                                                                           |
 | font-family               | font family                                                                                                                            |
-| grid-align                | 9 positions: center-left, center-right, top-left, top-right, bottom-left, bottom-right, left-top, left-bottom, right-top, right-bottom |
+| grid-align                | 9 positions: top-left, top-center, top-right, center-left, center-center, center-right, bottom-left, bottom-center, bottom-right       |
 | icon-theme                | null will fetch the default icon theme                                                                                                 |
 | icon-size                 | int                                                                                                                                    |
 | tray-gap                  | int                                                                                                                                    |

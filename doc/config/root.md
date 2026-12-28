@@ -7,6 +7,6 @@
 }
 ```
 
-| Name    | Description                                                              |
-| ------- | ------------------------------------------------------------------------ |
-| widgets | List of widgets, can be either a `Button`/`Slider`/`Workspace`/`WrapBox` |
+| Name    | Description                                                                   |
+| ------- | ----------------------------------------------------------------------------- |
+| widgets | List of widgets, can be any of `Button`/`Slider`/`Workspace`/`WrapBox`/`Dock` |
