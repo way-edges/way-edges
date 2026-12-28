@@ -8,7 +8,7 @@ Usage: way-edges [OPTIONS] [COMMAND]
 Commands:
   schema     print json schema of the configurations to the stdout
   daemon     (deprecated) run daemon. There can only be one daemon at a time
-  togglepin  toggle pin of a widget under certain group. format: <group_name>:<widget_name>
+  togglepin  toggle pin of the widget with the given namespace
   reload     reload widget configuration
   quit       close daemon
   help       Print this message or the help of the given subcommand(s)

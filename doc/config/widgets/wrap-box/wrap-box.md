@@ -2,7 +2,7 @@
 
 ```kdl
 wrap-box {
-  align "center-left" // 9 positions: center-left, center-right, top-left, top-right, bottom-left, bottom-right, left-top, left-bottom, right-top, right-bottom
+  align "center-left" // 9 positions: top-left, top-center, top-right, center-left, center-center, center-right, bottom-left, bottom-center, bottom-right
   gap 10
   // outlook "window" {
   //   color "#00000000"
@@ -23,17 +23,16 @@ wrap-box {
     }
   }
   item "ring" {
-      index -1 -1 // position in the grid layout. -1 means next available position.
-      // ... ring configs omitted here for brevity
-    }
-  ]
+    index -1 -1 // position in the grid layout. -1 means next available position.
+    // ... ring configs omitted here for brevity
+  }
 }
 ```
 
 | Name    | Description                                                                                                                            |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | type    | const `wrap-box`                                                                                                                       |
-| align   | 9 positions: center-left, center-right, top-left, top-right, bottom-left, bottom-right, left-top, left-bottom, right-top, right-bottom |
+| align   | 9 positions: top-left, top-center, top-right, center-left, center-center, center-right, bottom-left, bottom-center, bottom-right |
 | gap     | gap between each widget                                                                                                                |
 | outlook | `window` or `board`                                                                                                                    |
 | items   | _**grid layout**_ widgets with each of their index and config                                                                          |

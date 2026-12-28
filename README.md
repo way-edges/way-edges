@@ -2,7 +2,7 @@
 
 ## 🔍 Doc
 
-Please refer to [doc](doc) directory.
+Read it at <https://way-edges.github.io>, or in the [doc](doc) directory.
 
 > [!WARNING]
 > **master branch always refer to the latest but may not be released configurations, if you are using a released binary, please match the corresponding commit with the tag you are on**.

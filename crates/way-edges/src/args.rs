@@ -54,11 +54,10 @@ pub enum Command {
     #[command(name = "daemon", alias = "d")]
     Daemon,
 
-    /// toggle pin of a widget under certain group.
-    /// format: <group_name>:<widget_name>
+    /// toggle pin of the widget with the given namespace
     #[command(name = "togglepin")]
     TogglePin {
-        /// format: <group_name>:<widget_name>
+        /// `namespace` of the widget in the configuration
         #[clap(add = ArgValueCompleter::new(complete_widget_name))]
         namespace: String,
     },

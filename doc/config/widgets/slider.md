@@ -117,5 +117,5 @@ preset "backlight" {
 
 | Name   | Description                                                                                                                   |
 | ------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| type   | const `speaker` or const `microphone`                                                                                         |
+| type   | const `backlight`                                                                                                             |
 | device | this is the name of the device. Find it under `/sys/class/backlight/` It should be something like `nvidia_0`, `intel_0`, etc. |

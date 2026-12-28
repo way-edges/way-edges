@@ -9,7 +9,7 @@
 
 `tokio_unstable` cfg is required.
 
-But it's already specified in `cargo/config.toml` and `neoconf.json`, so you can just:
+But it's already specified in `.cargo/config.toml` and `.neoconf.json`, so you can just:
 
 ```shell
 cargo build --release
