@@ -1,3 +1,4 @@
+mod app_name;
 mod context;
 mod event;
 pub mod icon;

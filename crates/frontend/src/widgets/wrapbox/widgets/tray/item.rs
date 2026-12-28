@@ -742,8 +742,14 @@ mod tests {
 
     fn make_tray(title: Option<&str>, submenus: Vec<MenuItem>) -> Tray {
         Tray {
-            id: "test-tray".to_string(),
+            id: if title.is_some() {
+                "test-tray".to_string()
+            } else {
+                String::new()
+            },
             title: title.map(ToString::to_string),
+            tooltip_title: None,
+            app_name: None,
             icon: IconHandle::new(None),
             icon_theme_path: None,
             menu_path: None,

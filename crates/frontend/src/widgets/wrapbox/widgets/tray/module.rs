@@ -307,6 +307,8 @@ mod tests {
         Tray {
             id: id.to_string(),
             title: None,
+            tooltip_title: None,
+            app_name: None,
             icon: IconHandle::new(None),
             icon_theme_path: None,
             menu_path: None,

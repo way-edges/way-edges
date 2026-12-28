@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Mutex};
 use cairo::ImageSurface;
 use log::{error, warn};
 use system_tray::{
-    item::{IconPixmap, StatusNotifierItem},
+    item::{IconPixmap, StatusNotifierItem, Tooltip},
     menu::MenuDiff,
 };
 
@@ -261,6 +261,8 @@ pub enum MenuType {
 pub struct Tray {
     pub id: String,
     pub title: Option<String>,
+    pub tooltip_title: Option<String>,
+    pub app_name: Option<String>,
     pub icon: IconHandle,
     pub icon_theme_path: Option<String>,
     pub menu_path: Option<String>,
@@ -268,11 +270,23 @@ pub struct Tray {
 }
 unsafe impl Send for Tray {}
 
+fn normalize_title(s: Option<&str>) -> Option<&str> {
+    s.and_then(|s| s.lines().map(str::trim).find(|line| !line.is_empty()))
+}
+
 impl Tray {
+    pub fn display_title(&self) -> Option<&str> {
+        normalize_title(self.title.as_deref())
+            .or_else(|| normalize_title(self.tooltip_title.as_deref()))
+            .or_else(|| normalize_title(self.app_name.as_deref()))
+            .or_else(|| normalize_title(Some(self.id.as_str())))
+    }
+
     pub(super) fn new(value: StatusNotifierItem) -> Self {
         let StatusNotifierItem {
             id,
             title,
+            tool_tip,
             icon_theme_path,
             icon_name,
             icon_pixmap,
@@ -286,7 +300,6 @@ impl Tray {
             // attention_icon_name,
             // attention_icon_pixmap,
             // attention_movie_name,
-            // tool_tip,
             // item_is_menu,
         } = value;
 
@@ -295,10 +308,13 @@ impl Tray {
         let icon = IconHandle::new(icon);
 
         let menu_path = menu;
+        let tooltip_title = tool_tip.map(|t| t.title);
 
         Tray {
             id,
             title,
+            tooltip_title,
+            app_name: None,
             icon,
             menu_path,
             menu: None,
@@ -306,12 +322,19 @@ impl Tray {
         }
     }
     pub(super) fn update_title(&mut self, title: Option<String>) -> bool {
-        if self.title != title {
-            self.title = title;
-            true
-        } else {
-            false
-        }
+        let old = self.display_title().map(str::to_owned);
+        self.title = title;
+        self.display_title() != old.as_deref()
+    }
+    pub(super) fn update_tooltip(&mut self, tooltip: Option<Tooltip>) -> bool {
+        let old = self.display_title().map(str::to_owned);
+        self.tooltip_title = tooltip.map(|t| t.title);
+        self.display_title() != old.as_deref()
+    }
+    pub(super) fn update_app_name(&mut self, app_name: Option<String>) -> bool {
+        let old = self.display_title().map(str::to_owned);
+        self.app_name = app_name;
+        self.display_title() != old.as_deref()
     }
     pub(super) fn update_icon(&mut self, icon: Option<Icon>) -> bool {
         if self.icon.icon != icon {
@@ -380,5 +403,70 @@ impl Tray {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_tray(
+        id: &str,
+        title: Option<&str>,
+        tooltip_title: Option<&str>,
+        app_name: Option<&str>,
+    ) -> Tray {
+        Tray {
+            id: id.to_string(),
+            title: title.map(ToString::to_string),
+            tooltip_title: tooltip_title.map(ToString::to_string),
+            app_name: app_name.map(ToString::to_string),
+            icon: IconHandle::new(None),
+            icon_theme_path: None,
+            menu_path: None,
+            menu: None,
+        }
+    }
+
+    fn tooltip(title: &str) -> Tooltip {
+        Tooltip {
+            icon_name: String::new(),
+            icon_data: Vec::new(),
+            title: title.to_string(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn display_title_follows_fallback_priority_and_normalizes_whitespace() {
+        let mut tray = test_tray(
+            "chrome_status_icon_1",
+            Some("   \n  "),
+            Some(""),
+            None,
+        );
+        assert_eq!(tray.display_title(), Some("chrome_status_icon_1"));
+
+        assert!(tray.update_app_name(Some("QQ".into())));
+        assert_eq!(tray.display_title(), Some("QQ"));
+        assert!(!tray.update_app_name(Some("QQ".into())));
+
+        assert!(tray.update_tooltip(Some(tooltip("  TUXEDO Control Center \nExtra "))));
+        assert_eq!(tray.display_title(), Some("TUXEDO Control Center"));
+
+        assert!(tray.update_title(Some("Custom Title".into())));
+        assert_eq!(tray.display_title(), Some("Custom Title"));
+
+        // Tooltip update while explicit Title is set does not change effective display title
+        assert!(!tray.update_tooltip(Some(tooltip("Updated Tooltip"))));
+        assert_eq!(tray.display_title(), Some("Custom Title"));
+
+        // Clearing Title falls back to latest Tooltip title
+        assert!(tray.update_title(Some(String::new())));
+        assert_eq!(tray.display_title(), Some("Updated Tooltip"));
+
+        // Clearing Tooltip falls back to app_name
+        assert!(tray.update_tooltip(Some(tooltip(""))));
+        assert_eq!(tray.display_title(), Some("QQ"));
     }
 }

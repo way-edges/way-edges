@@ -3,7 +3,7 @@ use std::{
     ops::{Deref, DerefMut},
     sync::{
         atomic::{AtomicBool, AtomicPtr},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
 };
 
@@ -15,7 +15,7 @@ use crate::{
     tray::item::{Icon, RootMenu},
 };
 
-use super::{event::TrayEventSignal, item::Tray};
+use super::{app_name::resolve_app_name, event::TrayEventSignal, item::Tray};
 
 /// destination
 pub type TrayMsg = TrayEventSignal;
@@ -127,11 +127,10 @@ impl TrayMap {
                         log::debug!("NOT IMPLEMENTED STATUS");
                         false
                     }
-                    system_tray::client::UpdateEvent::Tooltip(_) => {
-                        // maybe some other time
-                        log::debug!("NOT IMPLEMENTED TOOLTIP");
-                        false
-                    }
+                    system_tray::client::UpdateEvent::Tooltip(tooltip) => self
+                        .get_mut(&dest)
+                        .map(|tray| tray.lock().unwrap().update_tooltip(tooltip))
+                        .unwrap_or_default(),
                     system_tray::client::UpdateEvent::MenuDiff(diffs) => {
                         if let Some(tray) = self.get_mut(&dest) {
                             diffs
@@ -175,11 +174,28 @@ impl TrayContext {
         }
     }
     pub fn call(&mut self, e: Event) {
-        if let Some(dest) = self.tray_map.handle_event(e) {
-            self.cbs.iter().for_each(|(_, cb)| {
-                cb.send(dest.clone()).unwrap();
-            });
+        if let Some(signal) = self.tray_map.handle_event(e) {
+            if let TrayEventSignal::Add(dest, tray) = &signal {
+                spawn_app_name_lookup(dest.clone(), Arc::downgrade(tray));
+            }
+            self.broadcast(&signal);
         }
+    }
+    fn update_app_name(&mut self, dest: &Arc<String>, target: &Arc<Mutex<Tray>>, app_name: Option<String>) {
+        let Some(current) = self.tray_map.get(dest) else {
+            return;
+        };
+        if !Arc::ptr_eq(current, target) {
+            return;
+        }
+        if current.lock().unwrap().update_app_name(app_name) {
+            self.broadcast(&TrayEventSignal::Update(dest.clone()));
+        }
+    }
+    fn broadcast(&self, signal: &TrayEventSignal) {
+        self.cbs.iter().for_each(|(_, cb)| {
+            cb.send(signal.clone()).unwrap();
+        });
     }
     fn add_cb(&mut self, cb: Sender<TrayMsg>) -> TrayBackendHandle {
         let key = self.count;
@@ -239,4 +255,36 @@ pub fn register_tray(cb: Sender<TrayMsg>) -> TrayBackendHandle {
 
 pub fn unregister_tray(id: i32) {
     get_tray_context().blocking_lock().remove_cb(id);
+}
+
+fn spawn_app_name_lookup(dest: Arc<String>, tray: Weak<Mutex<Tray>>) {
+    static DBUS_PROXY: tokio::sync::OnceCell<Option<zbus::fdo::DBusProxy<'static>>> =
+        tokio::sync::OnceCell::const_new();
+
+    get_backend_runtime_handle().spawn(async move {
+        let proxy = DBUS_PROXY
+            .get_or_init(|| async {
+                match zbus::Connection::session().await {
+                    Ok(conn) => zbus::fdo::DBusProxy::new(&conn).await.ok(),
+                    Err(e) => {
+                        log::warn!("failed to connect session dbus for tray app name lookup: {e}");
+                        None
+                    }
+                }
+            })
+            .await
+            .as_ref();
+
+        let app_name = resolve_app_name(proxy, &dest).await;
+        if app_name.is_none() {
+            return;
+        }
+        let Some(tray) = tray.upgrade() else {
+            return;
+        };
+        get_tray_context()
+            .lock()
+            .await
+            .update_app_name(&dest, &tray, app_name);
+    });
 }

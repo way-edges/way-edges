@@ -44,7 +44,7 @@ impl<'a> HeaderDrawArg<'a> {
             return icon_surf;
         }
 
-        let Some(title) = tray.title.as_ref().filter(|title| !title.is_empty()) else {
+        let Some(title) = tray.display_title() else {
             return icon_surf;
         };
 
@@ -52,14 +52,14 @@ impl<'a> HeaderDrawArg<'a> {
 
         static ICON_TEXT_GAP: i32 = 4;
 
-        if p >= 1.0 {
-            return combine_horizonal_center(&[icon_surf, text_surf], Some(ICON_TEXT_GAP));
-        }
-
         let (icon_w, icon_h) = (icon_surf.width(), icon_surf.height());
         let (text_w, text_h) = (text_surf.width(), text_surf.height());
         if text_w <= 0 || text_h <= 0 {
             return icon_surf;
+        }
+
+        if p >= 1.0 {
+            return combine_horizonal_center(&[icon_surf, text_surf], Some(ICON_TEXT_GAP));
         }
 
         let extra_w = ((ICON_TEXT_GAP + text_w) as f64 * p).round() as i32;
@@ -464,4 +464,46 @@ pub fn combine_horizonal_center(imgs: &[ImageSurface], gap: Option<i32>) -> Imag
     });
 
     surf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{animation::AnimationList, mouse_state::MouseEvent};
+    use backend::tray::item::IconHandle;
+    use config::def::shared::Curve;
+    use smithay_client_toolkit::seat::pointer::BTN_RIGHT;
+    use std::sync::Arc;
+
+    #[test]
+    fn draw_header_renders_fallback_title_when_sni_title_is_empty() {
+        let conf = TrayConfig {
+            icon_size: 24,
+            transition_duration: 0,
+            animation_curve: Curve::Linear,
+            ..TrayConfig::default()
+        };
+        let tray = Tray {
+            id: "chrome_status_icon_1".into(),
+            title: Some(String::new()),
+            tooltip_title: Some(String::new()),
+            app_name: Some("QQ".into()),
+            icon: IconHandle::new(None),
+            icon_theme_path: None,
+            menu_path: None,
+            menu: None,
+        };
+        let mut animations = AnimationList::new();
+        let mut state = TrayState::new(Arc::new("tray".into()), &tray, &conf, &mut animations, false);
+        let closed = state.draw(&tray, &conf, &mut animations);
+        assert_eq!((closed.width(), closed.height()), (24, 24));
+
+        assert!(state.on_mouse_event(
+            MouseEvent::Release((5.0, 5.0), BTN_RIGHT),
+            &conf,
+            &mut animations,
+        ));
+        let opened = state.draw(&tray, &conf, &mut animations);
+        assert!(opened.width() > closed.width());
+    }
 }

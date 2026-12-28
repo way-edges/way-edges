@@ -520,8 +520,10 @@ mod tests {
     #[test]
     fn get_hovering_tracks_header_menu_and_bounds_mid_animation_for_all_alignments() {
         let tray = Tray {
-            id: "align-test".to_string(),
+            id: String::new(),
             title: None,
+            tooltip_title: None,
+            app_name: None,
             icon: IconHandle::new(None),
             icon_theme_path: None,
             menu_path: None,
