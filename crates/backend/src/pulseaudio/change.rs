@@ -17,3 +17,7 @@ pub fn set_vol(kind: DeviceKind, name: String, vol: f64, debounce_ctx: std::sync
 pub fn set_mute(kind: DeviceKind, name: String, mute: bool) {
     send_command_if_inited(PaCommand::SetMute { kind, name, mute });
 }
+
+pub fn switch_next_device(kind: DeviceKind) {
+    send_command_if_inited(PaCommand::SwitchNext { kind });
+}

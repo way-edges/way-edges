@@ -83,8 +83,11 @@ pub struct ProgressState<T: ProgressData> {
     progress: T,
 }
 impl<T: ProgressData> ProgressState<T> {
-    fn calculate(&self, pos: (f64, f64)) -> f64 {
+    pub fn calculate(&self, pos: (f64, f64)) -> f64 {
         (self.func)(self.length, self.border_width, pos)
+    }
+    pub fn scroll_unit(&self) -> f64 {
+        self.scroll_unit
     }
     pub fn p(&self) -> f64 {
         self.progress.get()

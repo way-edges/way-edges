@@ -14,6 +14,7 @@ use libpulse_binding::{
         subscribe::{Facility, InterestMaskSet, Operation},
         Context, FlagSet, State,
     },
+    proplist::Proplist,
     volume::{ChannelVolumes, Volume},
 };
 use libpulse_tokio::TokioMain;
@@ -112,8 +113,21 @@ fn get_avg_volume(cv: ChannelVolumes) -> f64 {
     cv.avg().0 as f64 / Volume::NORMAL.0 as f64
 }
 
-fn resolve_label<'a>(description: Option<&'a str>, name: &'a str) -> &'a str {
-    description.filter(|s| !s.trim().is_empty()).unwrap_or(name)
+fn resolve_label(proplist: &Proplist, description: Option<&str>, name: &str) -> String {
+    proplist
+        .get_str("node.nick")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            proplist
+                .get_str("device.nick")
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            description
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| name.to_string())
 }
 
 fn calculate_volume(channel_volumes: &mut ChannelVolumes, vol_percentage: f64) {
@@ -180,6 +194,33 @@ fn apply_mute(ctx: &Rc<RefCell<Context>>, kind: DeviceKind, name: &str, mute: bo
     }
 }
 
+fn apply_switch_next(ctx: &Rc<RefCell<Context>>, pa: &Rc<RefCell<PA>>, kind: DeviceKind) {
+    let Some((seq, next_name)) = pa.borrow_mut().advance_switch_target(kind) else {
+        return;
+    };
+    let pa_cb = Rc::clone(pa);
+    let ctx_weak = Rc::downgrade(ctx);
+    let mut ctx_mut = ctx.borrow_mut();
+    if ctx_mut.get_state() != State::Ready {
+        drop(ctx_mut);
+        pa.borrow_mut().finish_pending_switch(kind, seq, false);
+        return;
+    }
+    let finish = move |ok| {
+        if ctx_weak.upgrade().is_some_and(|c| is_context_ready(&c)) {
+            pa_cb.borrow_mut().finish_pending_switch(kind, seq, ok);
+        }
+    };
+    match kind {
+        DeviceKind::Sink => {
+            ctx_mut.set_default_sink(&next_name, finish);
+        }
+        DeviceKind::Source => {
+            ctx_mut.set_default_source(&next_name, finish);
+        }
+    }
+}
+
 fn sink_cb(list_result: ListResult<&SinkInfo>, pa: &Rc<RefCell<PA>>, ctx: &Weak<RefCell<Context>>) {
     if !ctx.upgrade().is_some_and(|c| is_context_ready(&c)) {
         return;
@@ -188,13 +229,13 @@ fn sink_cb(list_result: ListResult<&SinkInfo>, pa: &Rc<RefCell<PA>>, ctx: &Weak<
         let Some(name) = info.name.as_deref() else {
             return;
         };
-        let label = resolve_label(info.description.as_deref(), name);
+        let label = resolve_label(&info.proplist, info.description.as_deref(), name);
         let volume = VInfo {
             vol: get_avg_volume(info.volume),
             is_muted: info.mute,
         };
         pa.borrow_mut()
-            .update_device(DeviceKind::Sink, info.index, name, label, volume);
+            .update_device(DeviceKind::Sink, info.index, name, &label, volume, false);
     }
 }
 
@@ -210,13 +251,20 @@ fn source_cb(
         let Some(name) = info.name.as_deref() else {
             return;
         };
-        let label = resolve_label(info.description.as_deref(), name);
+        let label = resolve_label(&info.proplist, info.description.as_deref(), name);
         let volume = VInfo {
             vol: get_avg_volume(info.volume),
             is_muted: info.mute,
         };
-        pa.borrow_mut()
-            .update_device(DeviceKind::Source, info.index, name, label, volume);
+        let is_monitor = info.monitor_of_sink.is_some();
+        pa.borrow_mut().update_device(
+            DeviceKind::Source,
+            info.index,
+            name,
+            &label,
+            volume,
+            is_monitor,
+        );
     }
 }
 
@@ -368,6 +416,13 @@ pub(super) fn handle_command(
             if pa.borrow().has_device(kind, &name) {
                 apply_mute(ctx, kind, &name, mute);
             }
+        }
+        PaCommand::SwitchNext { kind } => {
+            let Some(ctx) = active_ctx.filter(|c| is_context_ready(c)) else {
+                log::debug!("PulseAudio context is not ready, ignoring switch_next");
+                return;
+            };
+            apply_switch_next(ctx, pa, kind);
         }
     }
 }

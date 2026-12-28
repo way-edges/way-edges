@@ -73,10 +73,12 @@ fn vinfo(vol: f64, is_muted: bool) -> VInfo {
     VInfo { vol, is_muted }
 }
 
-fn dev(name: &str, label: &str) -> DeviceInfo {
+fn dev(name: &str, label: &str, device_index: Option<usize>, device_count: usize) -> DeviceInfo {
     DeviceInfo {
         name: name.to_string(),
         label: label.to_string(),
+        device_index,
+        device_count,
     }
 }
 
@@ -84,7 +86,7 @@ fn dev(name: &str, label: &str) -> DeviceInfo {
 fn register_sends_initial_event_prunes_closed_and_unregister_stops_delivery() {
     let mut pa = PA::default();
     let v0 = vinfo(0.5, false);
-    pa.update_device(DeviceKind::Sink, 1, "sink0", "Speakers", v0);
+    pa.update_device(DeviceKind::Sink, 1, "sink0", "Speakers", v0, false);
     pa.set_default(DeviceKind::Sink, Some("sink0"));
 
     // Cached device -> DeviceChanged immediately.
@@ -93,7 +95,7 @@ fn register_sends_initial_event_prunes_closed_and_unregister_stops_delivery() {
     assert_eq!(
         rx_cached.try_recv().unwrap(),
         AudioEvent::DeviceChanged {
-            device: dev("sink0", "Speakers"),
+            device: dev("sink0", "Speakers", Some(0), 1),
             volume: v0,
         }
     );
@@ -117,22 +119,29 @@ fn register_sends_initial_event_prunes_closed_and_unregister_stops_delivery() {
     drop(rx_drop_later);
 
     let v1 = vinfo(0.6, true);
-    pa.update_device(DeviceKind::Sink, 1, "sink0", "Speakers", v1);
+    pa.update_device(DeviceKind::Sink, 1, "sink0", "Speakers", v1, false);
     assert!(!pa.subscriptions.contains_key(&3));
     assert_eq!(rx_cached.try_recv().unwrap(), AudioEvent::VolumeChanged(v1));
 
     // Unregister stops delivery cleanly.
     pa.remove_cb(0);
-    pa.update_device(DeviceKind::Sink, 1, "sink0", "Speakers", vinfo(0.7, true));
+    pa.update_device(
+        DeviceKind::Sink,
+        1,
+        "sink0",
+        "Speakers",
+        vinfo(0.7, true),
+        false,
+    );
     assert!(rx_cached.try_recv().is_err());
 
     // Missing device appears -> DeviceChanged (never VolumeChanged first).
     let v_new = vinfo(0.4, false);
-    pa.update_device(DeviceKind::Sink, 2, "sink1", "Headphones", v_new);
+    pa.update_device(DeviceKind::Sink, 2, "sink1", "Headphones", v_new, false);
     assert_eq!(
         rx_missing.try_recv().unwrap(),
         AudioEvent::DeviceChanged {
-            device: dev("sink1", "Headphones"),
+            device: dev("sink1", "Headphones", None, 1),
             volume: v_new,
         }
     );
@@ -141,8 +150,22 @@ fn register_sends_initial_event_prunes_closed_and_unregister_stops_delivery() {
 #[test]
 fn volume_updates_emit_volume_changed_deduplicate_and_coalesce_metadata() {
     let mut pa = PA::default();
-    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", vinfo(0.5, false));
-    pa.update_device(DeviceKind::Sink, 2, "sink_b", "HDMI", vinfo(0.8, false));
+    pa.update_device(
+        DeviceKind::Sink,
+        1,
+        "sink_a",
+        "Speakers",
+        vinfo(0.5, false),
+        false,
+    );
+    pa.update_device(
+        DeviceKind::Sink,
+        2,
+        "sink_b",
+        "HDMI",
+        vinfo(0.8, false),
+        false,
+    );
     pa.set_default(DeviceKind::Sink, Some("sink_a"));
 
     let (tx_a, rx_a) = channel::channel();
@@ -154,21 +177,36 @@ fn volume_updates_emit_volume_changed_deduplicate_and_coalesce_metadata() {
 
     // Volume-only update -> VolumeChanged only, unrelated device not notified.
     let v1 = vinfo(0.65, true);
-    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", v1);
+    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", v1, false);
     assert_eq!(rx_a.try_recv().unwrap(), AudioEvent::VolumeChanged(v1));
     assert!(rx_b.try_recv().is_err());
 
+    // Non-default volume update -> default subscriber is not notified.
+    pa.update_device(
+        DeviceKind::Sink,
+        2,
+        "sink_b",
+        "HDMI",
+        vinfo(0.9, false),
+        false,
+    );
+    assert!(rx_a.try_recv().is_err());
+    assert_eq!(
+        rx_b.try_recv().unwrap(),
+        AudioEvent::VolumeChanged(vinfo(0.9, false))
+    );
+
     // Duplicate update -> no event.
-    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", v1);
+    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", v1, false);
     assert!(rx_a.try_recv().is_err());
 
     // Metadata + volume change together -> single DeviceChanged, no extra VolumeChanged.
     let v2 = vinfo(0.9, false);
-    pa.update_device(DeviceKind::Sink, 1, "sink_a", "USB DAC", v2);
+    pa.update_device(DeviceKind::Sink, 1, "sink_a", "USB DAC", v2, false);
     assert_eq!(
         rx_a.try_recv().unwrap(),
         AudioEvent::DeviceChanged {
-            device: dev("sink_a", "USB DAC"),
+            device: dev("sink_a", "USB DAC", Some(0), 2),
             volume: v2,
         }
     );
@@ -181,9 +219,9 @@ fn default_subscription_follows_switches_while_fixed_and_other_kind_stay_isolate
     let va = vinfo(0.3, false);
     let vb = vinfo(0.7, true);
     let vsrc = vinfo(0.5, false);
-    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", va);
-    pa.update_device(DeviceKind::Sink, 2, "sink_b", "Headphones", vb);
-    pa.update_device(DeviceKind::Source, 1, "src_a", "Mic", vsrc);
+    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", va, false);
+    pa.update_device(DeviceKind::Sink, 2, "sink_b", "Headphones", vb, false);
+    pa.update_device(DeviceKind::Source, 1, "src_a", "Mic", vsrc, false);
     pa.set_default(DeviceKind::Sink, Some("sink_a"));
     pa.set_default(DeviceKind::Source, Some("src_a"));
 
@@ -202,7 +240,7 @@ fn default_subscription_follows_switches_while_fixed_and_other_kind_stay_isolate
     assert_eq!(
         rx_def.try_recv().unwrap(),
         AudioEvent::DeviceChanged {
-            device: dev("sink_b", "Headphones"),
+            device: dev("sink_b", "Headphones", Some(1), 2),
             volume: vb,
         }
     );
@@ -215,7 +253,7 @@ fn default_subscription_follows_switches_while_fixed_and_other_kind_stay_isolate
 
     // Volume change on new default delivers VolumeChanged to default sub only.
     let vb2 = vinfo(0.85, false);
-    pa.update_device(DeviceKind::Sink, 2, "sink_b", "Headphones", vb2);
+    pa.update_device(DeviceKind::Sink, 2, "sink_b", "Headphones", vb2, false);
     assert_eq!(rx_def.try_recv().unwrap(), AudioEvent::VolumeChanged(vb2));
     assert!(rx_fixed.try_recv().is_err());
 
@@ -231,11 +269,11 @@ fn default_subscription_follows_switches_while_fixed_and_other_kind_stay_isolate
     assert!(pa.set_default(DeviceKind::Sink, Some("sink_c")));
     assert!(rx_def.try_recv().is_err());
     let vc = vinfo(0.25, false);
-    pa.update_device(DeviceKind::Sink, 3, "sink_c", "Bluetooth", vc);
+    pa.update_device(DeviceKind::Sink, 3, "sink_c", "Bluetooth", vc, false);
     assert_eq!(
         rx_def.try_recv().unwrap(),
         AudioEvent::DeviceChanged {
-            device: dev("sink_c", "Bluetooth"),
+            device: dev("sink_c", "Bluetooth", Some(2), 3),
             volume: vc,
         }
     );
@@ -244,8 +282,16 @@ fn default_subscription_follows_switches_while_fixed_and_other_kind_stay_isolate
 #[test]
 fn removal_and_disconnect_emit_unavailable_and_recover_without_stale_cache() {
     let mut pa = PA::default();
-    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", vinfo(0.5, false));
-    pa.update_device(DeviceKind::Sink, 2, "sink_b", "HDMI", vinfo(0.4, false));
+    let va = vinfo(0.5, false);
+    pa.update_device(DeviceKind::Sink, 1, "sink_a", "Speakers", va, false);
+    pa.update_device(
+        DeviceKind::Sink,
+        2,
+        "sink_b",
+        "HDMI",
+        vinfo(0.4, false),
+        false,
+    );
     pa.set_default(DeviceKind::Sink, Some("sink_a"));
 
     let (tx_def, rx_def) = channel::channel();
@@ -255,19 +301,32 @@ fn removal_and_disconnect_emit_unavailable_and_recover_without_stale_cache() {
     let _ = rx_def.try_recv();
     let _ = rx_b.try_recv();
 
-    // Removing non-default sink_b notifies sink_b sub only.
+    // Removing non-default sink_b emits Unavailable to sink_b and updates default's device_count.
     pa.remove_device(DeviceKind::Sink, 2);
     assert_eq!(rx_b.try_recv().unwrap(), AudioEvent::Unavailable);
-    assert!(rx_def.try_recv().is_err());
+    assert_eq!(
+        rx_def.try_recv().unwrap(),
+        AudioEvent::DeviceChanged {
+            device: dev("sink_a", "Speakers", Some(0), 1),
+            volume: va,
+        }
+    );
 
-    // sink_b reappearing sends DeviceChanged.
+    // sink_b reappearing sends DeviceChanged to sink_b and updates default's device_count back to 2.
     let vb_new = vinfo(0.6, true);
-    pa.update_device(DeviceKind::Sink, 20, "sink_b", "HDMI", vb_new);
+    pa.update_device(DeviceKind::Sink, 20, "sink_b", "HDMI", vb_new, false);
     assert_eq!(
         rx_b.try_recv().unwrap(),
         AudioEvent::DeviceChanged {
-            device: dev("sink_b", "HDMI"),
+            device: dev("sink_b", "HDMI", None, 1),
             volume: vb_new,
+        }
+    );
+    assert_eq!(
+        rx_def.try_recv().unwrap(),
+        AudioEvent::DeviceChanged {
+            device: dev("sink_a", "Speakers", Some(0), 2),
+            volume: va,
         }
     );
 
@@ -292,14 +351,146 @@ fn removal_and_disconnect_emit_unavailable_and_recover_without_stale_cache() {
 
     // Reconnect populates fresh state and recovers both existing and newly registered subs.
     let v_rec = vinfo(0.9, false);
-    pa.update_device(DeviceKind::Sink, 5, "sink_new", "USB", v_rec);
+    pa.update_device(DeviceKind::Sink, 5, "sink_new", "USB", v_rec, false);
     pa.set_default(DeviceKind::Sink, Some("sink_new"));
     let expected = AudioEvent::DeviceChanged {
-        device: dev("sink_new", "USB"),
+        device: dev("sink_new", "USB", Some(0), 1),
         volume: v_rec,
     };
     assert_eq!(rx_def.try_recv().unwrap(), expected);
     assert_eq!(rx_new.try_recv().unwrap(), expected);
+}
+
+#[test]
+fn rapid_and_roundtrip_switches_track_pending_seq_and_exclude_monitors() {
+    let mut pa = PA::default();
+    pa.update_device(DeviceKind::Sink, 1, "a", "A", vinfo(0.3, false), false);
+    pa.update_device(DeviceKind::Sink, 2, "b", "B", vinfo(0.5, false), false);
+    pa.update_device(DeviceKind::Sink, 3, "c", "C", vinfo(0.7, false), false);
+    pa.set_default(DeviceKind::Sink, Some("a"));
+
+    // Two switches before PulseAudio acknowledges the first: a -> b -> c.
+    let (seq1, t1) = pa.advance_switch_target(DeviceKind::Sink).unwrap();
+    let (seq2, t2) = pa.advance_switch_target(DeviceKind::Sink).unwrap();
+    assert_eq!(t1, "b");
+    assert_eq!(t2, "c");
+
+    // Older completion must not clobber newer pending target "c".
+    pa.finish_pending_switch(DeviceKind::Sink, seq1, true);
+    pa.set_default(DeviceKind::Sink, Some("b"));
+    let (seq3, t3) = pa.advance_switch_target(DeviceKind::Sink).unwrap();
+    assert_eq!(t3, "a");
+
+    pa.finish_pending_switch(DeviceKind::Sink, seq2, true);
+    assert!(pa.sinks.pending_switch.is_some());
+    pa.finish_pending_switch(DeviceKind::Sink, seq3, true);
+    assert_eq!(pa.sinks.pending_switch, None);
+
+    // Roundtrip switch a -> b -> a followed by external switch to b.
+    let (r1, rt1) = pa.advance_switch_target(DeviceKind::Sink).unwrap();
+    let (r2, rt2) = pa.advance_switch_target(DeviceKind::Sink).unwrap();
+    assert_eq!(rt1, "b");
+    assert_eq!(rt2, "c");
+    pa.finish_pending_switch(DeviceKind::Sink, r1, true);
+    pa.finish_pending_switch(DeviceKind::Sink, r2, true);
+    assert_eq!(pa.sinks.pending_switch, None);
+    pa.set_default(DeviceKind::Sink, Some("b"));
+    let (_r3, rt3) = pa.advance_switch_target(DeviceKind::Sink).unwrap();
+    assert_eq!(rt3, "c");
+}
+
+#[test]
+fn monitor_source_default_does_not_highlight_real_microphone_and_preserves_mute() {
+    let mut pa = PA::default();
+    let (tx, rx) = channel::channel();
+    pa.add_cb(0, tx, DeviceKind::Source, None);
+    assert_eq!(rx.try_recv().unwrap(), AudioEvent::Unavailable);
+
+    pa.update_device(
+        DeviceKind::Source,
+        1,
+        "mic_a",
+        "Mic A",
+        vinfo(0.6, true),
+        false,
+    );
+    pa.update_device(
+        DeviceKind::Source,
+        2,
+        "mic_b",
+        "Mic B",
+        vinfo(0.8, false),
+        false,
+    );
+    pa.update_device(
+        DeviceKind::Source,
+        3,
+        "sink_monitor",
+        "Monitor of Speakers",
+        vinfo(0.4, true),
+        true,
+    );
+    pa.set_default(DeviceKind::Source, Some("sink_monitor"));
+
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        AudioEvent::DeviceChanged {
+            device: dev("sink_monitor", "Monitor of Speakers", None, 2),
+            volume: vinfo(0.4, true),
+        }
+    );
+
+    // Switching from monitor targets first real mic; monitor is excluded from cycle.
+    let (seq1, next1) = pa.advance_switch_target(DeviceKind::Source).unwrap();
+    assert_eq!(next1, "mic_a");
+    pa.finish_pending_switch(DeviceKind::Source, seq1, true);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        AudioEvent::DeviceChanged {
+            device: dev("mic_a", "Mic A", Some(0), 2),
+            volume: vinfo(0.6, true),
+        }
+    );
+
+    // Next switch goes mic_a -> mic_b; each device retains its own mute state.
+    let (seq2, next2) = pa.advance_switch_target(DeviceKind::Source).unwrap();
+    assert_eq!(next2, "mic_b");
+    pa.finish_pending_switch(DeviceKind::Source, seq2, true);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        AudioEvent::DeviceChanged {
+            device: dev("mic_b", "Mic B", Some(1), 2),
+            volume: vinfo(0.8, false),
+        }
+    );
+
+    // Next switch wraps mic_b -> mic_a (skipping monitor).
+    let (seq3, next3) = pa.advance_switch_target(DeviceKind::Source).unwrap();
+    assert_eq!(next3, "mic_a");
+    pa.finish_pending_switch(DeviceKind::Source, seq3, true);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        AudioEvent::DeviceChanged {
+            device: dev("mic_a", "Mic A", Some(0), 2),
+            volume: vinfo(0.6, true),
+        }
+    );
+
+    // Explicit monitor subscription reports device_index: None, device_count: 1.
+    let (tx_mon, rx_mon) = channel::channel();
+    pa.add_cb(
+        1,
+        tx_mon,
+        DeviceKind::Source,
+        Some("sink_monitor".to_string()),
+    );
+    assert_eq!(
+        rx_mon.try_recv().unwrap(),
+        AudioEvent::DeviceChanged {
+            device: dev("sink_monitor", "Monitor of Speakers", None, 1),
+            volume: vinfo(0.4, true),
+        }
+    );
 }
 
 #[test]
@@ -364,8 +555,14 @@ fn handle_command_ignores_controls_on_non_ready_or_unknown_device_without_panick
             Context::new(&mainloop, "NonReadyTest").expect("create context"),
         ));
         let pa = Rc::new(RefCell::new(PA::default()));
-        pa.borrow_mut()
-            .update_device(DeviceKind::Sink, 1, "sink0", "Speakers", vinfo(0.5, false));
+        pa.borrow_mut().update_device(
+            DeviceKind::Sink,
+            1,
+            "sink0",
+            "Speakers",
+            vinfo(0.5, false),
+            false,
+        );
 
         // Context is Unconnected (not Ready) -> must not call into libpulse Operation::from_raw.
         for name in ["sink0", "missing", "", "invalid\0name"] {
@@ -388,6 +585,13 @@ fn handle_command_ignores_controls_on_non_ready_or_unknown_device_without_panick
                 Some(&ctx),
             );
         }
+        handle_command(
+            PaCommand::SwitchNext {
+                kind: DeviceKind::Sink,
+            },
+            &pa,
+            Some(&ctx),
+        );
         assert!(!pa.borrow().has_device(DeviceKind::Sink, "missing"));
         assert!(!pa.borrow().has_device(DeviceKind::Sink, "invalid\0name"));
 
