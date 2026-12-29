@@ -416,7 +416,7 @@
           ]
         },
         "margins": {
-          "$ref": "#/$defs/NumMargins"
+          "$ref": "#/$defs/Margins"
         },
         "monitor": {
           "$ref": "#/$defs/MonitorSpecifier"
@@ -427,6 +427,9 @@
         },
         "offset": {
           "$ref": "#/$defs/NumOrRelative"
+        },
+        "padding": {
+          "$ref": "#/$defs/NumMargins"
         },
         "pin-key": {
           "type": "integer",

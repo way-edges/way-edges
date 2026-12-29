@@ -94,7 +94,7 @@ dock {
   color "#222"
   border-radius 10
   border-width 0
-  margins {
+  padding {
     top 0
     left 0
     bottom 0
@@ -164,7 +164,7 @@ dock {
 | border-color  | color                                                                                                                                  |
 | border-width  | int                                                                                                                                    |
 | border-radius | int                                                                                                                                    |
-| margins       |                                                                                                                                        |
+| padding       | inner padding around workspace groups                                                                                                  |
 
 ## workspaces
 

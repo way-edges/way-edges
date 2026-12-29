@@ -318,7 +318,7 @@ impl Default for Workspaces {
             separator_margin: dt_wk_separator_margin(),
             separator_radius: dt_wk_separator_radius(),
             gap: dt_wk_gap(),
-            margins: dt_margin(),
+            margins: dt_wk_margin(),
         }
     }
 }
@@ -375,9 +375,9 @@ pub struct DockConfig {
     #[serde(default = "dt_border_radius")]
     pub border_radius: f64,
 
-    #[knus(child, default = dt_margin())]
-    #[serde(default = "dt_margin")]
-    pub margins: NumMargins,
+    #[knus(child, default = dt_padding())]
+    #[serde(default = "dt_padding")]
+    pub padding: NumMargins,
 
     #[knus(child, default = dt_workspaces())]
     #[serde(default = "dt_workspaces")]
@@ -402,7 +402,7 @@ impl Default for DockConfig {
             border_color: dt_border_color(),
             border_width: dt_border_width(),
             border_radius: dt_border_radius(),
-            margins: dt_margin(),
+            padding: dt_padding(),
             workspaces: Workspaces::default(),
             windows: Windows::default(),
         }
@@ -427,7 +427,7 @@ def_fallback!(dt_border_color, Color, Color::rgba(0, 0, 0, 0));
 def_fallback!(dt_border_width, f64, 0.0);
 def_fallback!(dt_border_radius, f64, 10.0);
 def_fallback!(
-    dt_margin,
+    dt_padding,
     NumMargins,
     NumMargins {
         left: 3,
@@ -525,7 +525,7 @@ dock {
     border-color "#111111"
     border-width 2
     border-radius 15
-    margins {
+    padding {
         left 4
         right 4
         top 4
@@ -598,7 +598,7 @@ dock {
             assert_eq!(dock_config.border_width, 2.0);
             assert_eq!(dock_config.border_radius, 15.0);
             assert_eq!(
-                dock_config.margins,
+                dock_config.padding,
                 NumMargins {
                     left: 4,
                     right: 4,
@@ -822,6 +822,59 @@ mod integration_tests {
             assert_eq!(
                 dock.widget.windows.hover_bg_color,
                 parse_color("#12345678").unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn margins_and_padding_decode_independently_in_kdl_and_json() {
+        use crate::def::shared::NumOrRelative;
+
+        let kdl_margins_only = parse_kdl(
+            r##"dock {
+            edge "right"
+            position "bottom"
+            margins { bottom 100; }
+        }"##,
+        )
+        .unwrap();
+        let json_margins_only = parse_jsonc(
+            r##"{"widgets":[{"type":"dock","edge":"right","position":"bottom","margins":{"bottom":100}}]}"##,
+        )
+        .unwrap();
+        for root in [kdl_margins_only, json_margins_only] {
+            let WidgetConf::Dock(dock) = &root.widgets[0] else {
+                panic!("Expected dock")
+            };
+            assert_eq!(dock.common.margins.bottom, NumOrRelative::Num(100.0));
+            assert_eq!(dock.widget.padding, dt_padding());
+        }
+
+        let kdl_both = parse_kdl(
+            r##"dock {
+            edge "right"
+            margins { bottom "10%"; }
+            padding { left 4; right 5; top 6; bottom 7; }
+        }"##,
+        )
+        .unwrap();
+        let json_both = parse_jsonc(
+            r##"{"widgets":[{"type":"dock","edge":"right","margins":{"bottom":"10%"},"padding":{"left":4,"right":5,"top":6,"bottom":7}}]}"##,
+        )
+        .unwrap();
+        for root in [kdl_both, json_both] {
+            let WidgetConf::Dock(dock) = &root.widgets[0] else {
+                panic!("Expected dock")
+            };
+            assert_eq!(dock.common.margins.bottom, NumOrRelative::Relative(0.1));
+            assert_eq!(
+                dock.widget.padding,
+                NumMargins {
+                    left: 4,
+                    right: 5,
+                    top: 6,
+                    bottom: 7,
+                }
             );
         }
     }

@@ -228,7 +228,7 @@ impl DockLayout {
         widths: &mut WidthCache,
     ) -> Self {
         let dock_border = config.border_width;
-        let dm: MarginsF64 = (&config.margins).into();
+        let dm: MarginsF64 = (&config.padding).into();
         let wb = config.workspaces.border_width;
         let wm: MarginsF64 = (&config.workspaces.margins).into();
         let win_border = config.windows.border_width;
@@ -1286,7 +1286,7 @@ mod tests {
     use backend::dock::{DockWindowData, DockWorkspaceData};
 
     #[test]
-    fn empty_dock_keeps_its_margins_in_both_orientations() {
+    fn empty_dock_keeps_its_padding_in_both_orientations() {
         let config = DockConfig::default();
         let mut fonts = FontSystem::new();
         let icons = HashMap::new();
@@ -1300,7 +1300,7 @@ mod tests {
             };
             assert_eq!(
                 main_axis,
-                (config.margins.left + config.margins.right) as f64
+                (config.padding.left + config.padding.right) as f64
             );
             assert!(layout.rect.width() > 0.0 && layout.rect.height() > 0.0);
             assert!(layout.find_clicked_item(0.0, 0.0).is_none());
