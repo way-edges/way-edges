@@ -930,6 +930,34 @@ fn collapse_workspace_edge(rect: Rectangle, is_vertical: bool, at_end: bool) -> 
     }
 }
 
+fn collapse_separator(rect: Rectangle, is_vertical: bool) -> Rectangle {
+    if is_vertical {
+        Rectangle::new(rect.x() + rect.width() / 2.0, rect.y(), 0.0, rect.height())
+    } else {
+        Rectangle::new(rect.x(), rect.y() + rect.height() / 2.0, rect.width(), 0.0)
+    }
+}
+
+fn interpolate_separator(
+    previous: Rectangle,
+    target: Rectangle,
+    is_vertical: bool,
+    progress: f64,
+) -> Rectangle {
+    let had_prev = previous.width() > 0.0 && previous.height() > 0.0;
+    let has_target = target.width() > 0.0 && target.height() > 0.0;
+    match (had_prev, has_target) {
+        (true, true) => interpolate_rect(previous, target, progress),
+        (false, true) => {
+            interpolate_rect(collapse_separator(target, is_vertical), target, progress)
+        }
+        (true, false) => {
+            interpolate_rect(previous, collapse_separator(previous, is_vertical), progress)
+        }
+        (false, false) => Rectangle::new(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
 fn interpolate_placeholder(
     previous: Option<DockPlaceholder>,
     target: Option<DockPlaceholder>,
@@ -1092,8 +1120,12 @@ impl Transition {
                             + (workspace.tag_rect.height() - workspace.status_rect.height()) / 2.0,
                     );
                 }
-                workspace.separator_rect =
-                    interpolate_rect(previous.separator_rect, target.separator_rect, progress);
+                workspace.separator_rect = interpolate_separator(
+                    previous.separator_rect,
+                    target.separator_rect,
+                    is_vertical,
+                    progress,
+                );
             } else if let Some(&anchor) = self.appearing_anchors.get(&workspace.id) {
                 workspace.rect = interpolate_rect(anchor, target.rect, progress);
                 workspace.tag_rect = interpolate_rect(
@@ -1142,27 +1174,31 @@ impl Transition {
             }
             for (window, target) in workspace.windows.iter_mut().zip(&target.windows) {
                 if let Some(previous) = self.windows.get(&window.id) {
-                    let target_rect = target.rect;
                     let target_icon = target.icon_rect;
                     let target_title = target.title_rect;
                     window.rect = interpolate_rect(previous.rect, target.rect, progress);
                     window.icon_rect =
                         interpolate_rect(previous.icon_rect, target.icon_rect, progress);
-                    window.title_rect =
-                        if previous.title_rect.width() <= 0.0 && target_title.width() > 0.0 {
-                            Rectangle::new(
-                                window.icon_rect.x() + window.icon_rect.width() + target_title.x()
-                                    - target_icon.x()
-                                    - target_icon.width(),
-                                window.rect.y() + target_title.y() - target_rect.y(),
-                                target_title.width() * progress,
-                                target_title.height(),
-                            )
-                        } else {
-                            interpolate_rect(previous.title_rect, target_title, progress)
-                        };
-                    window.separator_rect =
-                        interpolate_rect(previous.separator_rect, target.separator_rect, progress);
+                    window.title_rect = if target_title.width() <= 0.0 {
+                        Rectangle::new(0.0, 0.0, 0.0, 0.0)
+                    } else if previous.title_rect.width() <= 0.0 {
+                        Rectangle::new(
+                            window.icon_rect.x() + window.icon_rect.width() + target_title.x()
+                                - target_icon.x()
+                                - target_icon.width(),
+                            window.icon_rect.y() + target_title.y() - target_icon.y(),
+                            target_title.width() * progress,
+                            target_title.height(),
+                        )
+                    } else {
+                        interpolate_rect(previous.title_rect, target_title, progress)
+                    };
+                    window.separator_rect = interpolate_separator(
+                        previous.separator_rect,
+                        target.separator_rect,
+                        is_vertical,
+                        progress,
+                    );
                 }
             }
         }
@@ -1897,5 +1933,178 @@ mod tests {
             }),
         );
         assert_eq!(dragging.rect.width(), idle.rect.width());
+    }
+
+    #[test]
+    fn rapid_focus_retarget_keeps_title_anchored_to_its_window() {
+        let mut config = DockConfig::default();
+        config.workspaces.show_titles = true;
+        config.windows.show_titles = ShowTitles::Focused;
+        let mut data = DockData {
+            workspaces: [(1, "code"), (2, "browser"), (3, "chat")]
+                .into_iter()
+                .map(|(id, name)| {
+                    (
+                        id,
+                        DockWorkspaceData {
+                            id,
+                            idx: id,
+                            name: Some(name.into()),
+                            output: Some("A".into()),
+                            is_active: id == 3,
+                            is_focused: id == 3,
+                        },
+                    )
+                })
+                .collect(),
+            windows: vec![
+                DockWindowData {
+                    id: 1,
+                    workspace_id: Some(1),
+                    app_id: None,
+                    title: Some("Editor".into()),
+                    is_focused: false,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+                DockWindowData {
+                    id: 2,
+                    workspace_id: Some(2),
+                    app_id: None,
+                    title: Some("Browser".into()),
+                    is_focused: false,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+                DockWindowData {
+                    id: 3,
+                    workspace_id: Some(3),
+                    app_id: None,
+                    title: Some("QQ".into()),
+                    is_focused: true,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+                DockWindowData {
+                    id: 4,
+                    workspace_id: Some(3),
+                    app_id: None,
+                    title: Some("DingTalk".into()),
+                    is_focused: false,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+            ],
+        };
+        let mut fonts = FontSystem::new();
+        for vertical in [false, true] {
+            data.windows[2].is_focused = true;
+            data.windows[3].is_focused = false;
+            let on_qq = DockLayout::calculate(&data, &config, &HashMap::new(), &mut fonts, vertical);
+            let target_qq = &on_qq.workspaces[2].windows[0];
+
+            data.windows[2].is_focused = false;
+            data.windows[3].is_focused = true;
+            let on_dt = DockLayout::calculate(&data, &config, &HashMap::new(), &mut fonts, vertical);
+
+            // Mid-flight away from QQ: unfocused title must not drift toward (0, 0).
+            let mid_away = DockLayout::interpolate(&on_qq, &on_dt, 0.8);
+            assert_eq!(mid_away.workspaces[2].windows[0].title_rect.width(), 0.0);
+
+            // Rapidly switching back to QQ mid-flight must keep QQ's title anchored inside QQ's row.
+            for progress in [0.0, 0.25, 0.5, 0.75] {
+                let returning = DockLayout::interpolate(&mid_away, &on_qq, progress);
+                let qq = &returning.workspaces[2].windows[0];
+                assert!(qq.title_rect.x() >= qq.icon_rect.x() + qq.icon_rect.width());
+                assert!(qq.title_rect.y() >= qq.rect.y());
+                assert!(
+                    qq.title_rect.y() + qq.title_rect.height()
+                        <= qq.rect.y() + qq.rect.height() + 0.001
+                );
+                assert!(
+                    qq.title_rect.x() + qq.title_rect.width()
+                        <= qq.rect.x() + qq.rect.width() + 0.001
+                );
+                assert_eq!(qq.title_rect.height(), target_qq.title_rect.height());
+            }
+        }
+    }
+
+    #[test]
+    fn appearing_and_disappearing_separators_stay_anchored_in_place() {
+        let mut config = DockConfig::default();
+        config.windows.gap = 12.0;
+        config.windows.separator_width = 2.0;
+        let data_two = DockData {
+            workspaces: [(
+                1,
+                DockWorkspaceData {
+                    id: 1,
+                    idx: 1,
+                    name: Some("code".into()),
+                    output: Some("A".into()),
+                    is_active: true,
+                    is_focused: true,
+                },
+            )]
+            .into(),
+            windows: vec![
+                DockWindowData {
+                    id: 1,
+                    workspace_id: Some(1),
+                    app_id: None,
+                    title: Some("One".into()),
+                    is_focused: true,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+                DockWindowData {
+                    id: 2,
+                    workspace_id: Some(1),
+                    app_id: None,
+                    title: Some("Two".into()),
+                    is_focused: false,
+                    is_floating: false,
+                    is_urgent: false,
+                },
+            ],
+        };
+        let mut data_one = data_two.clone();
+        data_one.windows.remove(0);
+        data_one.windows[0].is_focused = true;
+
+        let mut fonts = FontSystem::new();
+        for vertical in [false, true] {
+            let one =
+                DockLayout::calculate(&data_one, &config, &HashMap::new(), &mut fonts, vertical);
+            let two =
+                DockLayout::calculate(&data_two, &config, &HashMap::new(), &mut fonts, vertical);
+            let target_sep = two.workspaces[0].windows[1].separator_rect;
+            assert!(target_sep.width() > 0.0 && target_sep.height() > 0.0);
+
+            // Appearing separator (slot 0 -> slot 1) expands in place instead of flying from (0, 0).
+            let appear = DockLayout::interpolate(&one, &two, 0.5);
+            let sep = appear.workspaces[0].windows[1].separator_rect;
+            if vertical {
+                assert_eq!(sep.y(), target_sep.y());
+                assert!(sep.x() >= target_sep.x());
+                assert!(sep.x() + sep.width() <= target_sep.x() + target_sep.width() + 0.001);
+            } else {
+                assert_eq!(sep.x(), target_sep.x());
+                assert!(sep.y() >= target_sep.y());
+                assert!(sep.y() + sep.height() <= target_sep.y() + target_sep.height() + 0.001);
+            }
+
+            // Disappearing separator (slot 1 -> slot 0) collapses in place instead of flying to (0, 0).
+            let disappear = DockLayout::interpolate(&two, &one, 0.5);
+            let sep = disappear.workspaces[0].windows[0].separator_rect;
+            if vertical {
+                assert_eq!(sep.y(), target_sep.y());
+                assert!(sep.x() >= target_sep.x());
+            } else {
+                assert_eq!(sep.x(), target_sep.x());
+                assert!(sep.y() >= target_sep.y());
+            }
+        }
     }
 }
