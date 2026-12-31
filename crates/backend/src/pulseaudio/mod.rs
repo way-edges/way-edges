@@ -1,141 +1,339 @@
 pub mod change;
 mod pa;
+#[cfg(test)]
+mod tests;
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        OnceLock,
+    },
 };
 
 use calloop::channel::Sender;
-pub use pa::PulseAudioDevice;
-pub use pa::VInfo;
+use tokio::sync::mpsc;
 
-use crate::runtime::get_backend_runtime_handle;
+pub type CallbackID = i32;
 
-#[derive(Default)]
-struct VInfoMap(HashMap<String, VInfo>);
-impl VInfoMap {
-    fn get_by_name(&self, n: &str) -> Option<VInfo> {
-        let a = self.0.get(n).cloned();
-        a
-    }
-    fn set_by_name(&mut self, n: String, v: VInfo) {
-        self.0.insert(n, v);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceKind {
+    Sink,
+    Source,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VInfo {
+    pub vol: f64,
+    pub is_muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioEvent {
+    DeviceChanged { device: DeviceInfo, volume: VInfo },
+    VolumeChanged(VInfo),
+    Unavailable,
+}
+
+enum PaCommand {
+    Register {
+        id: CallbackID,
+        cb: Sender<AudioEvent>,
+        kind: DeviceKind,
+        name: Option<String>,
+    },
+    Unregister {
+        id: CallbackID,
+    },
+    SetVol {
+        kind: DeviceKind,
+        name: String,
+        vol: f64,
+    },
+    SetMute {
+        kind: DeviceKind,
+        name: String,
+        mute: bool,
+    },
+}
+
+struct Subscription {
+    kind: DeviceKind,
+    name: Option<String>,
+    cb: Sender<AudioEvent>,
+}
+
+impl Subscription {
+    fn matches(&self, kind: DeviceKind, device_name: &str, is_default: bool) -> bool {
+        if self.kind != kind {
+            return false;
+        }
+        match self.name.as_deref() {
+            Some(target) => target == device_name,
+            None => is_default,
+        }
     }
 }
 
-type CallbackID = i32;
+struct DeviceRecord {
+    index: u32,
+    label: String,
+    volume: VInfo,
+}
 
+#[derive(Default)]
+struct DeviceStore {
+    devices: HashMap<String, DeviceRecord>,
+    default: Option<String>,
+}
+
+impl DeviceStore {
+    fn has_device(&self, name: &str) -> bool {
+        self.devices.contains_key(name)
+    }
+
+    fn is_default(&self, name: &str) -> bool {
+        self.default.as_deref() == Some(name)
+    }
+
+    fn target_record(&self, sub_name: Option<&str>) -> Option<(&str, &DeviceRecord)> {
+        let name = sub_name.or(self.default.as_deref())?;
+        self.devices
+            .get_key_value(name)
+            .map(|(k, v)| (k.as_str(), v))
+    }
+
+    fn device_event(&self, sub_name: Option<&str>) -> Option<AudioEvent> {
+        let (name, record) = self.target_record(sub_name)?;
+        Some(AudioEvent::DeviceChanged {
+            device: DeviceInfo {
+                name: name.to_string(),
+                label: record.label.clone(),
+            },
+            volume: record.volume,
+        })
+    }
+
+    fn remove_by_index(&mut self, index: u32) -> Option<(String, bool)> {
+        let name = self
+            .devices
+            .iter()
+            .find(|(_, record)| record.index == index)
+            .map(|(name, _)| name.clone())?;
+        self.devices.remove(&name);
+        let was_default = self.default.as_deref() == Some(name.as_str());
+        if was_default {
+            self.default = None;
+        }
+        Some((name, was_default))
+    }
+}
+
+/// Actor-owned PulseAudio state: long-lived subscriptions paired with per-connection device stores.
+#[derive(Default)]
 struct PA {
-    count: i32,
-    cbs: HashMap<CallbackID, Sender<VInfo>>,
-    device_map: HashMap<PulseAudioDevice, HashSet<CallbackID>>,
-
-    sink_vinfo_map: VInfoMap,
-    source_vinfo_map: VInfoMap,
-    default_sink: Option<String>,
-    default_source: Option<String>,
+    subscriptions: HashMap<CallbackID, Subscription>,
+    sinks: DeviceStore,
+    sources: DeviceStore,
 }
 
 impl PA {
-    fn new() -> Self {
-        PA {
-            count: 0,
-            cbs: HashMap::new(),
-            device_map: HashMap::new(),
+    fn store(&self, kind: DeviceKind) -> &DeviceStore {
+        match kind {
+            DeviceKind::Sink => &self.sinks,
+            DeviceKind::Source => &self.sources,
+        }
+    }
 
-            sink_vinfo_map: VInfoMap::default(),
-            source_vinfo_map: VInfoMap::default(),
-            default_sink: None,
-            default_source: None,
+    fn store_mut(&mut self, kind: DeviceKind) -> &mut DeviceStore {
+        match kind {
+            DeviceKind::Sink => &mut self.sinks,
+            DeviceKind::Source => &mut self.sources,
         }
     }
-    fn call_device(&mut self, device: &PulseAudioDevice, vinfo: VInfo) {
-        if let Some(ids) = self.device_map.get(device) {
-            ids.iter().for_each(|id| {
-                let cb = self.cbs.get(id).unwrap();
-                cb.send(vinfo).unwrap();
-            })
-        }
+
+    fn has_device(&self, kind: DeviceKind, name: &str) -> bool {
+        self.store(kind).has_device(name)
     }
-    fn call(&mut self, device: PulseAudioDevice, vinfo: VInfo) {
-        match &device {
-            PulseAudioDevice::NamedSink(name) => {
-                if self.default_sink.as_ref().is_some_and(|dt| dt == name) {
-                    self.call_device(&PulseAudioDevice::DefaultSink, vinfo);
-                }
-                self.sink_vinfo_map.set_by_name(name.clone(), vinfo);
+
+    fn retain_and_notify(
+        &mut self,
+        mut event_for: impl FnMut(&Subscription, &DeviceStore) -> Option<AudioEvent>,
+    ) {
+        let sinks = &self.sinks;
+        let sources = &self.sources;
+        self.subscriptions.retain(|_, sub| {
+            let store = match sub.kind {
+                DeviceKind::Sink => sinks,
+                DeviceKind::Source => sources,
+            };
+            match event_for(sub, store) {
+                Some(event) => sub.cb.send(event).is_ok(),
+                None => true,
             }
-            PulseAudioDevice::NamedSource(name) => {
-                if self.default_source.as_ref().is_some_and(|dt| dt == name) {
-                    self.call_device(&PulseAudioDevice::DefaultSource, vinfo);
+        });
+    }
+
+    fn notify_matching(
+        &mut self,
+        kind: DeviceKind,
+        device_name: &str,
+        is_default: bool,
+        mut make_event: impl FnMut() -> AudioEvent,
+    ) {
+        self.retain_and_notify(|sub, _| {
+            sub.matches(kind, device_name, is_default)
+                .then(&mut make_event)
+        });
+    }
+
+    fn add_cb(
+        &mut self,
+        id: CallbackID,
+        cb: Sender<AudioEvent>,
+        kind: DeviceKind,
+        name: Option<String>,
+    ) {
+        let initial = self
+            .store(kind)
+            .device_event(name.as_deref())
+            .unwrap_or(AudioEvent::Unavailable);
+        if cb.send(initial).is_err() {
+            return;
+        }
+        self.subscriptions
+            .insert(id, Subscription { kind, name, cb });
+    }
+
+    fn remove_cb(&mut self, id: CallbackID) {
+        self.subscriptions.remove(&id);
+    }
+
+    fn update_device(
+        &mut self,
+        kind: DeviceKind,
+        index: u32,
+        name: &str,
+        label: &str,
+        volume: VInfo,
+    ) {
+        let (is_default, device_changed) = {
+            let store = self.store_mut(kind);
+            let is_default = store.is_default(name);
+            if let Some(record) = store.devices.get_mut(name) {
+                let metadata_changed = record.index != index || record.label != label;
+                if !metadata_changed && record.volume == volume {
+                    return;
                 }
-                self.source_vinfo_map.set_by_name(name.clone(), vinfo);
+                if metadata_changed {
+                    record.index = index;
+                    if record.label != label {
+                        record.label.clear();
+                        record.label.push_str(label);
+                    }
+                }
+                record.volume = volume;
+                (is_default, metadata_changed)
+            } else {
+                store.devices.insert(
+                    name.to_string(),
+                    DeviceRecord {
+                        index,
+                        label: label.to_string(),
+                        volume,
+                    },
+                );
+                (is_default, true)
             }
-            _ => unreachable!(),
+        };
+
+        if device_changed {
+            self.notify_matching(kind, name, is_default, || AudioEvent::DeviceChanged {
+                device: DeviceInfo {
+                    name: name.to_string(),
+                    label: label.to_string(),
+                },
+                volume,
+            });
+        } else {
+            self.notify_matching(kind, name, is_default, || AudioEvent::VolumeChanged(volume));
         }
-        self.call_device(&device, vinfo);
     }
-    fn add_cb(&mut self, cb: Sender<VInfo>, device: PulseAudioDevice) -> i32 {
-        let key = self.count;
-        self.count += 1;
 
-        match &device {
-            PulseAudioDevice::DefaultSink => self
-                .default_sink
-                .as_ref()
-                .and_then(|name| self.sink_vinfo_map.get_by_name(name)),
-            PulseAudioDevice::DefaultSource => self
-                .default_source
-                .as_ref()
-                .and_then(|name| self.source_vinfo_map.get_by_name(name)),
-            PulseAudioDevice::NamedSink(name) => self.sink_vinfo_map.get_by_name(name),
-            PulseAudioDevice::NamedSource(name) => self.source_vinfo_map.get_by_name(name),
+    /// Updates the default device name for `kind`.
+    /// Returns `true` when `new_default` is `Some` and not yet cached in the store.
+    fn set_default(&mut self, kind: DeviceKind, new_default: Option<&str>) -> bool {
+        let store = self.store_mut(kind);
+        if store.default.as_deref() == new_default {
+            return new_default.is_some_and(|name| !store.has_device(name));
         }
-        .map(|vinfo| cb.send(vinfo));
 
-        self.cbs.insert(key, cb);
-        self.device_map.entry(device).or_default().insert(key);
+        let had_device = store.target_record(None).is_some();
+        store.default = new_default.map(str::to_string);
+        let has_new_device = store.target_record(None).is_some();
 
-        key
+        if has_new_device || had_device {
+            self.retain_and_notify(|sub, store| {
+                (sub.kind == kind && sub.name.is_none())
+                    .then(|| store.device_event(None).unwrap_or(AudioEvent::Unavailable))
+            });
+        }
+        new_default.is_some() && !has_new_device
     }
-    fn remove_cb(&mut self, key: i32) {
-        self.cbs.remove_entry(&key);
+
+    fn remove_device(&mut self, kind: DeviceKind, index: u32) {
+        let Some((removed_name, was_default)) = self.store_mut(kind).remove_by_index(index) else {
+            return;
+        };
+        self.notify_matching(kind, &removed_name, was_default, || AudioEvent::Unavailable);
+    }
+
+    fn on_disconnect(&mut self) {
+        self.retain_and_notify(|sub, store| {
+            store
+                .target_record(sub.name.as_deref())
+                .map(|_| AudioEvent::Unavailable)
+        });
+        self.sinks = DeviceStore::default();
+        self.sources = DeviceStore::default();
     }
 }
 
-static IS_PA_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static GLOBAL_PA: AtomicPtr<PA> = AtomicPtr::new(std::ptr::null_mut());
-fn init_pa() {
-    IS_PA_INITIALIZED.store(true, Ordering::Release);
-    GLOBAL_PA.store(Box::into_raw(Box::new(PA::new())), Ordering::Release);
-}
-fn is_pa_inited() -> bool {
-    IS_PA_INITIALIZED.load(Ordering::Acquire)
-}
-fn get_pa() -> &'static mut PA {
-    unsafe { GLOBAL_PA.load(Ordering::Acquire).as_mut().unwrap() }
-}
+static NEXT_CALLBACK_ID: AtomicI32 = AtomicI32::new(0);
+static PA_TX: OnceLock<mpsc::UnboundedSender<PaCommand>> = OnceLock::new();
 
-pub fn try_init_pulseaudio() -> Result<(), String> {
-    if !is_pa_inited() {
-        init_pa();
-        pa::init_pulseaudio_subscriber();
-    }
-    Ok(())
-}
-
-pub fn register_callback(cb: Sender<VInfo>, device: PulseAudioDevice) -> Result<i32, String> {
-    get_backend_runtime_handle().block_on(async move {
-        try_init_pulseaudio()?;
-        Ok(get_pa().add_cb(cb, device))
+fn pa_sender() -> &'static mpsc::UnboundedSender<PaCommand> {
+    PA_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        pa::init_pulseaudio_subscriber(rx);
+        tx
     })
 }
 
-pub fn unregister_callback(key: i32) {
-    get_backend_runtime_handle().block_on(async move {
-        if is_pa_inited() {
-            get_pa().remove_cb(key);
-        }
-    })
+fn send_command_if_inited(cmd: PaCommand) {
+    if let Some(tx) = PA_TX.get() {
+        let _ = tx.send(cmd);
+    }
+}
+
+pub fn register_callback(
+    cb: Sender<AudioEvent>,
+    kind: DeviceKind,
+    name: Option<String>,
+) -> Result<CallbackID, String> {
+    let tx = pa_sender();
+    let id = NEXT_CALLBACK_ID.fetch_add(1, Ordering::Relaxed);
+    tx.send(PaCommand::Register { id, cb, kind, name })
+        .map_err(|_| "PulseAudio backend is not running".to_string())?;
+    Ok(id)
+}
+
+pub fn unregister_callback(key: CallbackID) {
+    send_command_if_inited(PaCommand::Unregister { id: key });
 }
