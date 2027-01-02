@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>way-edges · Audio slider prototype</title>
+    <style>
+      /* Embedded from crates/util/src/text/slide_font.rs for offline preview. */
+      @font-face {
+        font-family: WayEdges-Slide;
+        font-weight: 500;
+        src: url(data:font/otf;base64,T1RUTwAJAIAAAwAQQ0ZGIKdP2zsAAAhcAAAUmU9TLzJy0msLAAABAAAAAGBjbWFwAd4B4QAAB6gAAACUaGVhZC2ndQIAAACcAAAANmhoZWEIuwWeAAAA1AAAACRobXR4Nj4AAAAAHPgAAAA4bWF4cAAOUAAAAAD4AAAABm5hbWUZabHjAAABYAAABkVwb3N0AAMAAAAACDwAAAAgAAEAAAABAACipA+1Xw889QADCAAAAAAA45GUyQAAAADjkZTJAAD/6gdtBo4AAAADAAIAAAAAAAAAAQAACLn93AAAB7MAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAA4AAFAAAA4AAAADBAkB9AAFAAACigK7AAAAjAKKArsAAAHfADEBAgAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAABYWFhYAEAAIAA5CLn93AAABo4AFgAAAAEAAAAABF0GjgAgACAAAAAAACIBngABAAAAAAAAACUDYwABAAAAAAABAA4AAAABAAAAAAACAAYAKgABAAAAAAADACIEQQABAAAAAAAEABUAPAABAAAAAAAFAAIDXQABAAAAAAAGABQAewABAAAAAAAHACUD0gABAAAAAAAIAAwAtwABAAAAAAAJAAwAtwABAAAAAAAKACUDYwABAAAAAAALABgA2wABAAAAAAAMABgA2wABAAAAAAANAKQBIwABAAAAAAAOABoDDwABAAAAAAAQAA4AAAABAAAAAAARAAYAKgADAAEECQAAAEoDiAADAAEECQABABwADgADAAEECQACAAwAMAADAAEECQADAEQEYwADAAEECQAEACoAUQADAAEECQAFAAQDXwADAAEECQAGACgAjwADAAEECQAHAEoD9wADAAEECQAIABgAwwADAAEECQAJABgAwwADAAEECQAKAEoDiAADAAEECQALADAA8wADAAEECQAMADAA8wADAAEECQANAUgBxwADAAEECQAOADQDKQADAAEECQAQABwADgADAAEECQARAAwAMFdheUVkZ2VzLVNsaWRlAFcAYQB5AEUAZABnAGUAcwAtAFMAbABpAGQAZUl0YWxpYwBJAHQAYQBsAGkAY1dheUVkZ2VzLVNsaWRlIEl0YWxpYwBXAGEAeQBFAGQAZwBlAHMALQBTAGwAaQBkAGUAIABJAHQAYQBsAGkAY1dheUVkZ2VzLVNsaWRlSXRhbGljAFcAYQB5AEUAZABnAGUAcwAtAFMAbABpAGQAZQBJAHQAYQBsAGkAY1Zlcm5vbiBBZGFtcwBWAGUAcgBuAG8AbgAgAEEAZABhAG0Ac2NvZGUubmV3dHlwb2dyYXBoeS5jby51awBjAG8AZABlAC4AbgBlAHcAdAB5AHAAbwBnAHIAYQBwAGgAeQAuAGMAbwAuAHUAa0NvcHlyaWdodCAoYykgMjAxMywgdmVybm9uIGFkYW1zICh2ZXJubm9iaWxlQGdtYWlsLmNvbSksd2l0aCBSZXNlcnZlZCBGb250IE5hbWUgT3N3YWxkLiBUaGlzIEZvbnQgU29mdHdhcmUgaXMgbGljZW5zZWQgdW5kZXIgdGhlIFNJTCBPcGVuIEZvbnQgTGljZW5zZSwgVmVyc2lvbiAxLjEuAEMAbwBwAHkAcgBpAGcAaAB0ACAAKABjACkAIAAyADAAMQAzACwAIAB2AGUAcgBuAG8AbgAgAGEAZABhAG0AcwAgACgAdgBlAHIAbgBuAG8AYgBpAGwAZQBAAGcAbQBhAGkAbAAuAGMAbwBtACkALAB3AGkAdABoACAAUgBlAHMAZQByAHYAZQBkACAARgBvAG4AdAAgAE4AYQBtAGUAIABPAHMAdwBhAGwAZAAuACAAVABoAGkAcwAgAEYAbwBuAHQAIABTAG8AZgB0AHcAYQByAGUAIABpAHMAIABsAGkAYwBlAG4AcwBlAGQAIAB1AG4AZABlAHIAIAB0AGgAZQAgAFMASQBMACAATwBwAGUAbgAgAEYAbwBuAHQAIABMAGkAYwBlAG4AcwBlACwAIABWAGUAcgBzAGkAbwBuACAAMQAuADEALmh0dHA6Ly9zY3JpcHRzLnNpbC5vcmcvT0ZMAGgAdAB0AHAAOgAvAC8AcwBjAHIAaQBwAHQAcwAuAHMAaQBsAC4AbwByAGcALwBPAEYATCIiACIAIkNvcHlyaWdodCAoYykgMjAxMC0xMyBieSBWZXJub24gQWRhbXMAQwBvAHAAeQByAGkAZwBoAHQAIAAoAGMAKQAgADIAMAAxADAALQAxADMAIABiAHkAIABWAGUAcgBuAG8AbgAgAEEAZABhAG0Ac09zd2FsZCBpcyBhIHRyYWRlbWFyayBvZiBWZXJub24gQWRhbXMATwBzAHcAYQBsAGQAIABpAHMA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jaqQsgiLi/umi4uLCIuLi4uLiwiGXohki2gIi4uLi4uLCItsjW6PbwiLi4uLi4sIk06cV6ReCIuLi4uLiwikX7NpwHQIi4uLi4uLCMF0zn/biwiLi4uLi4sIDvqz+Hx3FdiL0JnHpwiLi4uLi4sIxKa8s7PCCIuLi4uLiwiywarGoMsIi4uLi4uLCKDMm9WU3wiLi4uLi4sIj7ONsIuuCIuLi4uLiwiL94Yl9w37YYsIi4uFi4uLCIuLi4uLiwj7AIo8Z1pDCIuLoPdei4sIi4uLi4uLCJj3DaDjqcIIi4uLi4uLCKjCtabBiwiLi4uLi4sIxouweZtnCIuLi4uLiwiWdJBpi14Ii4uLi4uLCIt3inWJdAiLi/eii4uLCIuLi4uLiwiLjouPjI8IjI+Lj4uQCIuLi4uLiwiNoYygi58Ii4uLi4uLCIv3f/sS9wr7kIsIi4uLi4uLCEiLUIFXdgiLi4uLi4sIWHdfb2ZnCIuLi4uLiwhoaW1gcFcIi4uLi4uLCHFYd1Z9UgiLi4uLi4sIflWATYRECIuLUfzAi4sIi4uLi4uLCIhkiWmLbgiLi4uLi4sIi2aOZpBkCIuLi4uLiwiUSZ5RqFkIi4uLi4uLCKhYtGTAbwiLi4uLi4sIwG/LfdSLCIuLi4uLiwik924VZIttmHWlCIuLi4uLiwh2pH+riLMIi4uLi4uLCIqjip6LmQiLi4uLi4sIi6GMoo2jCIuLpveOi4sIi4uLi4uLCJynoqKnngiLi4uLi4sIqJ6qla2LCIuLi4uLiwibi5qJmIcIi4uLi4uLCJmGloaUhgiLi4uLi4sIk4aTgpKACIuLi4uLiwiPhZCAkXwIi4uLi4uLCI6EjX2OdwiLi4uLi4sIjISMfY10CIuLi36LiwiLi4uLi4sIi3yLf4qBCIuLi4uLiwiKgouBin4Iin6KhIuKCIuLi4uLiwiKfYl4iHQIi4uLi4uLCIdghWWDawiLi4uLi4sIhGyAbX1uCIuLi4uLiwh+cHp1dHwIi4uLi4uLCHZ8cYRtiwiLi4uLi4sIDvqz+KCLFYuL+HUcBcOLiwiLi5v3S4uLCIuL/YWLi4sIi4t1+2qLiwiLi/h0i4uLCIuL/Gsc+lyLiwiLi/ehi4uLCA76svh3dhX3tYv3Nfc7q/fjCIuLi4uLiwiOoYyji6QIi4uLi4uLCIv3J1b3ACLOCIuLi4uLiwj3C93R9w6e9zUIi4uLi4uLCI6qjaaLogiLi4uLi4sIiu9z3FzICIuLi4uLiwhP2Cqx+xmLCIuLi4uLiwj7GosiZT4+CD4+XiB9+x8Ii4uLi4uLCIl2ineLeAiLi4uLi4sIi/sXuCblQgiLi4uLi4sI+xxAPPsXdvtPCIuLi4uLiwiHZYlni2kIi4uLi4uLCIpojWqQbAiLi4uLi4sIlE6eV6heCIuLi4uLiwioXrRpwHQIi4uLi4uLCMJ0zH/YiwiLi4uLi4sIUPeBFYuLi4uLiwh2m32ghKYIi4uLi4uLCISnhqiJqgiLi4uLi4sIipGLlIuYCIuLi4uLiwiLo42jj6MIi4uLi4uLCJ/3TMvn9osIi4uLi4uLCOSLuEmL+xkIi4uLi4uLCItwinKIcgiLi4uLi4sIhmKGaYVyCIuLi4uLiwiEboFvfm4Ii4uLi4uLCH9weHVyegiLi4uLi4sIc3tug2qLCGqLb5N2mwj3OfmYFT6LZciL9w0Ii4uLi4uLCIugjaeOrAiLi4uLi4sIksucvqSyCIuLi4uLiwilsrCfvIsIi4uLi4uLCLqLq3ecZAiLi4uLi4sImG2SaItjCIuLi4uLiwiLe4p7iXoIi4uLi4uLCHr7RFUzLosIi4uLi4uLCA76s/hrdxXOi8aVv6AIi4uLi4uLCMCguKeurQiuraq2pcAIi4uLi4uLCKS8nsGaxgiLi4uLi4sImsWVyZLOCIuLxvjHi4sIi4uLi4uLCI6yjayLpwiLi4uLi4sIi7CIsYayCIuLi4uLiwiBzHjDb7wIb7xisVWoCIuLi4uLiwhXpkuZQIsIi4uLi4uLCD2LR31ScAiLi4uLi4sITm5aZGZZCGZZbFB0SAiLi4uLi4sIdUx7QYI3CIuLi4uLiwiHY4lli2gIi4uLi4uLCIv7ivH7D/dfiwiLi5GLi4sIi4uLi4uLCPaM2q+80giLi3b7XYuLCIuLi4uLiwh++w12M25SCIuLi4uLiwhwVmJwVIsIi4uLi4uLCFGLZp16rwiLi4uLi4sIgKSFrIu0CIuLi4uLiwiLooyhjqEIi4v7oouLiwiLi4uJi4sIi4uLi4uLCIqKi4qLigiLi4uLi4sIiomLiYuKCIuLi4uLiwiKiIuIi4gIi4uLi4uLCIl0inSLdQiLi4uLi4sIi/t/9xL7CvePiwiLi4uLi4sI6Pn5FXiLe419jwiLi4uLi4sIfI+AkoKVCIuLi4uLiwh/mIOVh5EIi4uLi4uLCIaThpmIoAiLi4uLi4sIiJ6Jm4qWCIuLi4uLiwiKkIuSi5YIi4uLi4uLCIuYi5aMlAiLi4uLi4sIi5KMno6qCIuLi4uLiwiMmI2gjqgIi4uLi4uLCJbontKlvAiLi4uLi4sIpr61pcKLCIuLi4uLiwjfi7VNi/sRCIuLi4uLiwiLcIpyiHMIi4tx+42LiwiLi4uLi4sIYElWakyLCIuLi4uLiwgOAAAAAckAAAHeAAAHswAAAbAAAAQeAAAEHwAABB8AAAQfAAAEHwAABB8AAAQfAAAEHwAABB4AAAQfAAA=)
+          format("opentype");
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body,
+      main {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+      }
+      body {
+        background: #101925;
+        user-select: none;
+        color: white;
+        font-family: "Roboto Condensed", "Noto Sans CJK SC", sans-serif;
+      }
+      main {
+        position: relative;
+        isolation: isolate;
+      }
+      canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        z-index: -1;
+        filter: saturate(0.53) brightness(0.81);
+      }
+      #rack {
+        display: flex;
+        max-width: 640px;
+        container-type: inline-size;
+      }
+      .channel {
+        --edge: #18a558;
+        --fill: #18a558cc;
+        --p: 17%;
+        --front: #fff;
+        --back: #edf3fa;
+        --lead: 44px;
+        position: relative;
+        width: 50%;
+        height: 9px;
+      }
+      .input {
+        --edge: #bd93f9;
+        --fill: #bd93f9cc;
+        --front: #24163d;
+        --p: 100%;
+      }
+      .channel.up {
+        height: 40px;
+      }
+      .face {
+        width: 100%;
+        height: 40px;
+        position: relative;
+        overflow: hidden;
+        touch-action: none;
+        transform: translateY(-31px);
+        transition: transform 180ms cubic-bezier(0.18, 0.89, 0.25, 1);
+        border: solid var(--edge);
+        border-width: 0 3px 3px;
+        border-radius: 0 0 11.5px 11.5px;
+      }
+      .up .face {
+        transform: translateY(0);
+      }
+      .face:before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: var(--fill);
+        transform: translateX(calc(var(--p) - 100%));
+        border-radius: 0 0 10px 10px;
+        transition: background 170ms;
+      }
+      .screen {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        color: var(--back);
+        opacity: 0.94;
+        transition: opacity 0.14s;
+      }
+      .front {
+        color: var(--front);
+        clip-path: inset(0 calc(100% - var(--p)) 0 0);
+      }
+      .rear {
+        clip-path: inset(0 0 0 var(--p));
+      }
+      .channel:not(.up) .screen {
+        opacity: 0;
+      }
+      .control {
+        position: absolute;
+        inset: 0;
+        cursor: ew-resize;
+        touch-action: none;
+        outline: none;
+      }
+      button {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: var(--lead);
+        height: 100%;
+        border: none;
+        background: none;
+        padding: 0;
+        outline: none;
+        color: inherit;
+        touch-action: none;
+        cursor: pointer;
+      }
+      button:focus-visible,
+      .control:focus-visible {
+        outline: 1px dashed #ffffffaa;
+        outline-offset: -3px;
+      }
+      svg {
+        display: block;
+        width: 100%;
+        height: 100%;
+        overflow: visible;
+      }
+      .symbol {
+        display: grid;
+        position: absolute;
+        place-items: center;
+        left: 0;
+        top: 0;
+        width: var(--lead);
+        height: 100%;
+      }
+      .symbol svg {
+        grid-area: 1 / 1;
+        width: 21px;
+        height: 21px;
+        transition:
+          transform 0.14s,
+          opacity 0.1s;
+      }
+      .symbol .swap {
+        opacity: 0;
+        transform: rotate(-40deg) scale(0.8);
+      }
+      .hot .symbol .swap {
+        opacity: 1;
+        transform: none;
+      }
+      .hot .symbol .role {
+        opacity: 0;
+        transform: scale(0.75);
+      }
+      .name {
+        position: absolute;
+        left: var(--lead);
+        top: 1px;
+        bottom: 0;
+        display: flex;
+        align-items: center;
+        right: 120px;
+        transition:
+          transform 0.14s,
+          opacity 0.1s;
+      }
+      .alias {
+        font-size: 15px;
+        letter-spacing: 0.65px;
+        line-height: 1.22;
+        font-weight: 680;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        transform: skewX(-8deg);
+        padding-inline: 1px 2px;
+      }
+
+      .readout {
+        font:
+          500 30px/1 WayEdges-Slide,
+          monospace;
+        position: absolute;
+        left: calc(100% - 11px);
+        top: 50%;
+        transform: translate(-100%, -50%);
+        transition:
+          left 0.19s cubic-bezier(0.2, 0.75, 0.22, 1),
+          transform 0.19s cubic-bezier(0.2, 0.75, 0.22, 1);
+        white-space: nowrap;
+        opacity: 0.91;
+      }
+      .dial .readout {
+        left: 50%;
+        transform: translate(-50%, -50%);
+        opacity: 0.78;
+      }
+      .dial .name {
+        transform: translateX(-14px);
+        opacity: 0;
+      }
+      .dial .symbol {
+        opacity: 0;
+        transition: opacity 0.12s;
+      }
+      .scale {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        justify-content: space-evenly;
+        opacity: 0.33;
+        transition: opacity 0.14s;
+      }
+      .scale i {
+        width: 1px;
+        height: 3px;
+        background: currentColor;
+      }
+      .scale i:nth-child(5) {
+        height: 5px;
+      }
+      .dial .scale {
+        opacity: 0;
+      }
+      .id {
+        position: absolute;
+        display: flex;
+        left: var(--lead);
+        gap: 3px;
+        bottom: 3px;
+        transform: skewX(-11deg);
+      }
+      .id i {
+        width: 8px;
+        height: 2px;
+        background: currentColor;
+        opacity: 0.24;
+      }
+      .id .now {
+        opacity: 0.9;
+      }
+      .dial .id {
+        opacity: 0;
+      }
+      .pin {
+        display: none;
+        position: absolute;
+        right: 4px;
+        top: 3px;
+        width: 3px;
+        height: 3px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+      .locked .pin {
+        display: block;
+      }
+      .muted {
+        --fill: #000b;
+        --front: #d0d4de;
+      }
+      .muted .symbol {
+        opacity: 1;
+      }
+      .muted .readout {
+        opacity: 0.56;
+      }
+      .muted .alias {
+        opacity: 0.71;
+      }
+      .turn .alias,
+      .turn .readout {
+        animation: roll 0.21s cubic-bezier(0.19, 0.87, 0.33, 1);
+      }
+      .turn .face:before {
+        transition: transform 0.21s cubic-bezier(0.19, 0.87, 0.33, 1);
+      }
+      @keyframes roll {
+        from {
+          translate: 0 -26px;
+          opacity: 0;
+        }
+        to {
+          translate: 0 0;
+        }
+      }
+      @container (max-width:594px) {
+        .name {
+          right: 102px;
+        }
+        .alias {
+          font-size: 14px;
+        }
+        .readout {
+          font-size: 25px;
+        }
+        .channel {
+          --lead: 37px;
+        }
+      }
+      @container (max-width:486px) {
+        .name {
+          right: 85px;
+        }
+        .alias {
+          font-size: 13px;
+          letter-spacing: 0.2px;
+        }
+        .readout {
+          font-size: 21px;
+          left: calc(100% - 6px);
+        }
+        .channel {
+          --lead: 33px;
+        }
+        .symbol svg {
+          width: 18px;
+          height: 18px;
+        }
+      }
+      @container (max-width:376px) {
+        .name {
+          right: 67px;
+        }
+        .alias {
+          font-size: 11px;
+        }
+        .readout {
+          font-size: 17px;
+        }
+        .channel {
+          --lead: 27px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="screen" aria-label="Audio slider prototype. All audio controls are simulated.">
+      <canvas aria-hidden="true"></canvas>
+      <div id="rack"></div>
+    </main>
+    <script>
+      const $ = (s) => document.querySelector(s),
+        screenEl = $("#screen"),
+        rack = $("#rack");
+      const glyphs = {
+        speaker: `<path fill="currentColor" d="M2.5 8h4L13 3v18l-6.5-5h-4A1.5 1.5 0 0 1 1 14.5v-5A1.5 1.5 0 0 1 2.5 8Z"/><path d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>`,
+        mute: `<path fill="currentColor" d="M2 8h4.5L13 3v18l-6.5-5H2a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z"/><path d="m16.5 9.5 5 5m0-5-5 5"/>`,
+        mic: `<rect x="8.5" y="2" width="7" height="13" rx="3.5" fill="currentColor"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/>`,
+        micOff: `<path d="M9 5a3 3 0 0 1 6 0v6M9 9v3a3 3 0 0 0 4.8 2.4M5 11v1a7 7 0 0 0 11.7 5.2M19 11v1l-.2 1.6M12 19v3m-3 0h6M2 2l20 20"/>`,
+        swap: `<path d="M4 10a8 8 0 0 1 13-4l3.4 3.5M20.4 4v5.5H15M20 14a8 8 0 0 1-13 4l-3.4-3.5M3.6 20v-5.5H9"/>`,
+      };
+      function svg(cls, key) {
+        return `<svg class="${cls}" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">${glyphs[key]}</svg>`;
+      }
+      function audio(input, devices) {
+        const el = document.createElement("section"),
+          role = input ? "Microphone" : "Speaker",
+          dir = input ? "input" : "output";
+        el.className = "channel up " + (input ? "input" : "output");
+        const marks = '<div class="scale">' + "<i></i>".repeat(9) + "</div>";
+        const display = ["rear", "front"]
+          .map(
+            (layer) =>
+              `<div class="screen ${layer}" aria-hidden="true">${marks}<span class="symbol"></span><div class="name"><span class="alias"></span></div><span class="id"></span><span class="readout"></span><i class="pin"></i></div>`,
+          )
+          .join("");
+        el.innerHTML = `<div class="face">${display}<div tabindex="0" class="control" role="slider" aria-valuemin="0" aria-valuemax="100"></div><button type="button"></button></div>`;
+        rack.append(el);
+        const face = el.querySelector(".face"),
+          track = el.querySelector(".control"),
+          btn = el.querySelector("button");
+        // Clip identical text layers to the filled and unfilled areas of the track.
+        const panels = [...el.querySelectorAll(".screen")];
+        let selected = 0,
+          press = null,
+          hover = false,
+          pin = false,
+          showcase = true,
+          hot = false,
+          exitTimer,
+          dialTimer,
+          flipTimer,
+          dial = false;
+        const device = () => devices[selected];
+        function position() {
+          el.classList.toggle("locked", pin);
+          el.classList.toggle(
+            "up",
+            !!(showcase || hover || pin || press || dial || el.querySelector(":focus-visible")),
+          );
+          el.classList.toggle("hot", hot && !press && !dial);
+        }
+        function volumeInfo() {
+          const { vol, muted } = device();
+          el.style.setProperty("--p", vol + "%");
+          track.setAttribute("aria-valuenow", vol);
+          track.setAttribute("aria-valuetext", vol + "%" + (muted ? ", muted" : ""));
+          for (const root of panels)
+            root.querySelector(".readout").textContent = vol.toFixed(2) + "%";
+        }
+        function draw() {
+          const d = device();
+          const key = input ? (d.muted ? "micOff" : "mic") : d.muted ? "mute" : "speaker";
+          el.classList.toggle("muted", !!d.muted);
+          btn.setAttribute(
+            "aria-label",
+            `Switch ${dir} from ${d.name} to ${devices[(selected + 1) % devices.length].name}`,
+          );
+          track.setAttribute("aria-label", `${role} volume, ${d.name}`);
+          for (const root of panels) {
+            root.querySelector(".symbol").innerHTML = svg("role", key) + svg("swap", "swap");
+            root.querySelector(".alias").textContent = rack.clientWidth < 594 ? d.short : d.alias;
+            root.querySelector(".id").innerHTML = devices
+              .map((_, i) => `<i class="${i === selected ? "now" : ""}"></i>`)
+              .join("");
+          }
+          volumeInfo();
+          position();
+        }
+        function settle() {
+          clearTimeout(dialTimer);
+          dial = false;
+          el.classList.remove("dial");
+          position();
+        }
+        function next() {
+          settle();
+          const locked = input && device().muted;
+          selected = (selected + 1) % devices.length;
+          if (locked) device().muted = true;
+          clearTimeout(flipTimer);
+          el.classList.remove("turn");
+          void el.offsetWidth;
+          el.classList.add("turn");
+          draw();
+          flipTimer = setTimeout(() => el.classList.remove("turn"), 235);
+        }
+        function setVol(value) {
+          el.classList.remove("turn");
+          clearTimeout(dialTimer);
+          dial = true;
+          el.classList.add("dial");
+          position();
+          device().vol = Math.round(Math.min(100, Math.max(0, value)) * 100) / 100;
+          volumeInfo();
+          if (!press) dialTimer = setTimeout(settle, 620);
+        }
+        function at(e) {
+          const { left, width } = track.getBoundingClientRect();
+          setVol((100 * (e.clientX - left)) / width);
+        }
+        function mute() {
+          device().muted = !device().muted;
+          draw();
+        }
+        function leave() {
+          showcase = false;
+          if (!el.matches(":hover")) hover = false;
+          position();
+        }
+        function reset() {
+          clearTimeout(exitTimer);
+          clearTimeout(flipTimer);
+          hot = false;
+          pin = false;
+          showcase = true;
+          press = null;
+          selected = 0;
+          for (const d of devices) {
+            d.vol = d.initial;
+            d.muted = false;
+          }
+          el.classList.remove("turn");
+          settle();
+          draw();
+        }
+        for (const d of devices) d.initial = d.vol;
+        el.onpointerenter = (e) => {
+          clearTimeout(exitTimer);
+          hover = true;
+          position();
+        };
+        el.onpointerleave = () => {
+          hot = false;
+          clearTimeout(exitTimer);
+          exitTimer = setTimeout(() => {
+            hover = false;
+            position();
+          }, 250);
+        };
+        el.onfocusin = position;
+        el.onfocusout = () => queueMicrotask(position);
+        btn.onpointerenter = () => {
+          hot = true;
+          position();
+        };
+        btn.onpointerleave = () => {
+          hot = false;
+          position();
+        };
+        btn.onclick = (e) => {
+          if (e.detail === 0) next();
+        };
+        face.onpointerdown = (e) => {
+          if (e.button !== 0 || !e.isPrimary) return;
+          if (e.pointerType === "touch" && face.getBoundingClientRect().bottom < 19) return;
+          press = { id: e.pointerId, selector: e.target === btn, x: e.clientX };
+          face.setPointerCapture(e.pointerId);
+          position();
+          if (!press.selector) at(e);
+        };
+        face.onpointermove = (e) => {
+          if (press?.id !== e.pointerId) return;
+          // A drag starting on the icon should still reach the low end of the track.
+          if (Math.abs(e.clientX - press.x) > 4) press.selector = false;
+          if (!press.selector) at(e);
+        };
+        face.onpointerup = (e) => {
+          if (press?.id !== e.pointerId) return;
+          const selector = press.selector;
+          press = null;
+          if (selector) {
+            if (btn.contains(document.elementFromPoint(e.clientX, e.clientY))) next();
+          } else at(e);
+          position();
+        };
+        face.onlostpointercapture = () => {
+          if (press) {
+            press = null;
+            settle();
+          }
+        };
+        face.onwheel = (e) => {
+          e.preventDefault();
+          if (e.deltaY) setVol(device().vol - 2 * Math.sign(e.deltaY));
+        };
+        face.oncontextmenu = (e) => {
+          e.preventDefault();
+          mute();
+        };
+        face.onmousedown = (e) => {
+          if (e.button === 1) e.preventDefault();
+        };
+        face.onauxclick = (e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            pin = !pin;
+            position();
+          }
+        };
+        track.onkeydown = (e) => {
+          const v = device().vol;
+          const val = {
+            ArrowLeft: v - 1,
+            ArrowRight: v + 1,
+            ArrowUp: v + 1,
+            ArrowDown: v - 1,
+            End: 100,
+            Home: 0,
+          }[e.key];
+          if (val !== undefined) {
+            e.preventDefault();
+            setVol(val);
+          }
+          if (e.key === "m" || e.key === " ") {
+            e.preventDefault();
+            mute();
+          }
+        };
+        new ResizeObserver(draw).observe(rack);
+        draw();
+        return { leave, reset };
+      }
+      const units = [
+        audio(false, [
+          {
+            alias: "PLAYSTATION LINK",
+            short: "PS LINK",
+            name: "PlayStation Link Adapter",
+            vol: 17,
+          },
+          { alias: "SPEAKERS", short: "SPEAKERS", name: "Built-in speakers", vol: 47 },
+        ]),
+        audio(true, [
+          {
+            alias: "PLAYSTATION LINK",
+            short: "PS LINK",
+            name: "PlayStation Link Adapter",
+            vol: 100,
+          },
+          { alias: "INTERNAL MIC", short: "INT MIC", name: "Built-in microphone", vol: 100 },
+        ]),
+      ];
+      rack.addEventListener("pointerleave", () => units.forEach((u) => u.leave()));
+      screenEl.addEventListener("pointerdown", (e) => {
+        if (!e.target.closest(".channel")) units.forEach((u) => u.leave());
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          document.activeElement.blur();
+          units.forEach((u) => u.leave());
+        }
+        if (e.key === "r") units.forEach((u) => u.reset());
+      });
+      // Stand-in desktop background, separate from the slider controls.
+      const canvas = $("canvas");
+      function wallpaper() {
+        const { width: w, height: h } = screenEl.getBoundingClientRect(),
+          dpr = Math.min(2, window.devicePixelRatio);
+        canvas.width = w * dpr;
+        canvas.height = h * dpr;
+        const g = canvas.getContext("2d");
+        g.scale(canvas.width / 1000, canvas.height / 500);
+        const gradient = (a, b, c, d, colors) => {
+          const grad = g.createLinearGradient(a, b, c, d);
+          colors.forEach((col, i) => grad.addColorStop(i / (colors.length - 1), col));
+          return grad;
+        };
+        g.fillStyle = gradient(270, 0, 670, 515, ["#101c31", "#233059", "#444982", "#9686ba"]);
+        g.fillRect(0, 0, 1000, 500);
+        function fold(path, coords, colors) {
+          const p = new Path2D(path + " L1200 900 L-80 900Z");
+          g.fillStyle = gradient(...coords, colors);
+          g.fill(p);
+        }
+        fold(
+          "M-80 250 C330 500 437 308 680 97 S970 -26 1190 -180",
+          [540, 200, 718, 434],
+          ["#888ed4", "#636db3", "#313965", "#171d45"],
+        );
+        fold(
+          "M-80 250 C330 500 460 321 695 121 S1020 -45 1190 -168",
+          [661, 110, 790, 334],
+          ["#747bcb", "#454591", "#29285d", "#171936"],
+        );
+        fold(
+          "M-80 347 C237 439 433 398 633 258 S898 140 1190 -103",
+          [710, 175, 857, 470],
+          ["#b0baf4", "#728cd3", "#426caa", "#213965", "#1d2846"],
+        );
+        fold(
+          "M-80 350 C232 435 424 399 630 267 S898 141 1190 -103",
+          [645, 236, 757, 426],
+          ["#7794dd", "#3766b0", "#22497d", "#142548"],
+        );
+        fold(
+          "M-80 477 C322 416 394 495 682 360 S977 116 1190 102",
+          [725, 322, 806, 479],
+          ["#7ed5e0", "#46a6c6", "#2a6898", "#1d3d67"],
+        );
+        fold(
+          "M-80 480 C321 428 427 489 692 363 S980 119 1190 102",
+          [725, 322, 806, 479],
+          ["#4aafca", "#317da9", "#1e4776", "#192b4a"],
+        );
+        fold(
+          "M-80 422 C279 359 563 601 817 363 S991 138 1190 91",
+          [862, 313, 983, 437],
+          ["#86ccdc", "#57a8b9", "#2a6888", "#163349", "#16273a"],
+        );
+        fold(
+          "M-80 422 C275 372 573 613 826 364 S991 138 1190 91",
+          [842, 364, 939, 482],
+          ["#417e9e", "#285270", "#18344f", "#101f32"],
+        );
+        fold(
+          "M-80 412 C176 349 333 491 581 512 S854 523 1190 284",
+          [377, 435, 354, 534],
+          ["#213c61", "#122442", "#101a33"],
+        );
+        const image = g.getImageData(0, 0, canvas.width, canvas.height);
+        let n = 85265;
+        for (let i = 0; i < image.data.length; i += 4) {
+          n = (Math.imul(1664525, n) + 1013904223) >>> 0;
+          let grain = (n / 4294967296 - 0.5) * 10;
+          for (let k = 0; k < 3; k++) image.data[i + k] += grain;
+        }
+        g.putImageData(image, 0, 0);
+      }
+      new ResizeObserver(wallpaper).observe(screenEl);
+    </script>
+  </body>
+</html>
